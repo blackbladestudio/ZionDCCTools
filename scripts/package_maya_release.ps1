@@ -233,12 +233,12 @@ def build_legacy_zip(legacy_source, legacy_version, out_dir):
 
 
 def main():
-	repo_root = Path(sys.argv[1])
-	version = sys.argv[2]
-	legacy_source = sys.argv[3]
-	legacy_version = sys.argv[4]
-	out_dir = Path(sys.argv[5])
-	git_commit = sys.argv[6]
+	repo_root = Path(os.environ["ZION_PACK_REPO"])
+	version = os.environ["ZION_PACK_VERSION"]
+	legacy_source = os.environ.get("ZION_PACK_LEGACY_SOURCE", "")
+	legacy_version = os.environ.get("ZION_PACK_LEGACY_VERSION", "1.0.0")
+	out_dir = Path(os.environ["ZION_PACK_OUT"])
+	git_commit = os.environ.get("ZION_PACK_COMMIT", "")
 
 	assets = [build_core_zip(repo_root, version, out_dir)]
 	manifest = {
@@ -262,7 +262,18 @@ if __name__ == "__main__":
 	main()
 '@
 
-$pyHelper | & $python.Source - $repoRoot $Version ($LegacySource + "") $LegacyVersion $OutputDir $gitCommit
-if ($LASTEXITCODE -ne 0) {
-	exit $LASTEXITCODE
+# 通过环境变量传参，规避 Windows PowerShell 5.1 调用原生 exe 时吞掉空字符串参数的问题。
+$env:ZION_PACK_REPO = $repoRoot
+$env:ZION_PACK_VERSION = $Version
+$env:ZION_PACK_LEGACY_SOURCE = if ($LegacySource) { $LegacySource } else { "" }
+$env:ZION_PACK_LEGACY_VERSION = $LegacyVersion
+$env:ZION_PACK_OUT = $OutputDir
+$env:ZION_PACK_COMMIT = $gitCommit
+try {
+	$pyHelper | & $python.Source -
+	if ($LASTEXITCODE -ne 0) {
+		exit $LASTEXITCODE
+	}
+} finally {
+	Remove-Item Env:ZION_PACK_REPO, Env:ZION_PACK_VERSION, Env:ZION_PACK_LEGACY_SOURCE, Env:ZION_PACK_LEGACY_VERSION, Env:ZION_PACK_OUT, Env:ZION_PACK_COMMIT -ErrorAction SilentlyContinue
 }
