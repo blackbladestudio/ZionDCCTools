@@ -100,10 +100,15 @@ function Download-PrivateReleaseAsset([string]$assetApiUrl, [string]$outFile, [s
 		$response = $null
 		try {
 			$response = $req.GetResponse()
-			$inStream = $response.GetResponseStream()
-			$outStream = [IO.File]::Create($outFile)
-			try { $inStream.CopyTo($outStream) } finally { $outStream.Dispose(); $inStream.Dispose() }
-			return
+			# .NET Framework 在 AllowAutoRedirect = $false 时对 3xx 直接返回响应，不抛 WebException。
+			if ([int]$response.StatusCode -in @(301, 302, 303, 307, 308)) {
+				$downloadUri = [Uri]$response.Headers["Location"]
+			} else {
+				$inStream = $response.GetResponseStream()
+				$outStream = [IO.File]::Create($outFile)
+				try { $inStream.CopyTo($outStream) } finally { $outStream.Dispose(); $inStream.Dispose() }
+				return
+			}
 		} catch [Net.WebException] {
 			$webResp = $_.Exception.Response -as [Net.HttpWebResponse]
 			if ($webResp -and [int]$webResp.StatusCode -in @(301, 302, 303, 307, 308)) {
@@ -137,7 +142,11 @@ function Download-PrivateReleaseAsset([string]$assetApiUrl, [string]$outFile, [s
 }
 
 function Verify-Sha256([string]$filePath, [string]$checksumPath, [string]$expectedName) {
-	$checksumText = (Get-Content -LiteralPath $checksumPath -Raw -Encoding UTF8).Trim()
+	$rawChecksum = Get-Content -LiteralPath $checksumPath -Raw -Encoding UTF8
+	if ([string]::IsNullOrWhiteSpace($rawChecksum)) {
+		throw "Empty checksum file for $expectedName"
+	}
+	$checksumText = $rawChecksum.Trim()
 	$escaped = [Regex]::Escape($expectedName)
 	$match = [Regex]::Match($checksumText, "^([a-fA-F0-9]{64})\s+\*?$escaped$")
 	if (-not $match.Success) {
