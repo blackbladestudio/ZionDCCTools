@@ -10,7 +10,8 @@
 param(
 	[string]$Version,
 	[string]$LegacySource,
-	[string]$LegacyVersion = "1.0.0",
+	[string]$LegacyVersion = "1.0.1",
+	[switch]$KeepFullLegacy,
 	[string]$OutputDir
 )
 
@@ -50,10 +51,14 @@ if ($gitCmd -and (Test-Path (Join-Path $repoRoot ".git"))) {
 
 $pyHelper = @'
 import hashlib
+import collections
 import json
 import os
 from pathlib import Path, PurePosixPath
+import re
+import sqlite3
 import sys
+import tempfile
 import zipfile
 
 # 必须剥离的本机授权/机器码记录文件（保留 certifi/cacert.pem 等正常运行依赖）
@@ -61,6 +66,39 @@ BLOCKED_LEGACY_SUFFIXES = (".mgreg",)
 BLOCKED_LEGACY_PATHS = (
 	"mgtools_licensedata/",
 	"mgtools_serverdata/mg_licenceconnector.txt",
+)
+# 仅面向 Windows x64 Maya 2022+ (Python 3)，剔除非 Windows 平台目录与原生二进制
+NON_WINDOWS_DIRS = frozenset(("linux", "linux64", "mac", "macos", "osx", "darwin", "win32"))
+NON_WINDOWS_EXTS = (".so", ".dylib", ".bundle", ".jnilib")
+PRE_2022_DIR_RE = re.compile(
+	r"^legacyhh/(?:"
+	r"presets/mslivelink/dhi/plugins/windows/20(?:1\d|20)/"
+	r"|files/mgear4-master/release/platforms/20(?:1\d|20)/"
+	r"|files/shapes/modules/[^/]+/plug-ins/win64/20(?:1\d|20)/"
+	r"|plug-ins/20(?:1\d|20)/"
+	r")"
+)
+MGTOOLS_OLD_PLUGIN_RE = re.compile(
+	r"^legacyhh/files/mgtools_[^/]+/mgtools/plug-ins/.*(?:8\.5|200[89]|201\d|2020|x32)",
+)
+OBSOLETE_PREFIXES = (
+	("duplicate_as5797", "legacyhh/scripts/advancedskeleton5.797/"),
+	("duplicate_as5797", "legacyhh/tools/advancedskeleton5.797.mel"),
+	("pre2022_ngskintools_v1", "legacyhh/scripts/ngskintools/"),
+	("pre2022_ngskintools_v1", "legacyhh/tools/rigging/ngskintools-1-8-3.mel"),
+	("pre2022_mgtools_icon2011", "legacyhh/files/mgtools_release_windows.v3.4.releasedate2021-05-23/mgtools/icon/2011/"),
+	("unused_residual", "legacyhh/files/http_file_server/"),
+	("unused_residual", "legacyhh/files/deploy/alibaba-puhuiti-medium.ttf"),
+	("offline_docs", "legacyhh/files/mgear4-master/docs/"),
+	("offline_docs", "legacyhh/presets/mslivelink/dhi/pose_wrangler/epic_pose_wrangler/docs/"),
+	("offline_docs", "legacyhh/files/mgtools_release_windows.v3.4.releasedate2021-05-23/mgtools/help/en/"),
+)
+# 同步清理已移除旧版工具及原包自带缺失文件空入口，避免面板出现无效按钮
+PRUNED_DB_UUIDS = (
+	"9D667B1B-A559-440C-81BD-D1F64FA08BD6",  # AdvancedSkeleton5.797（保留 5.860）
+	"DE5593A7-7D77-4034-B430-C6D9A7AFEEF7",  # ngskintools-1-8-3（仅支持 Maya 2017-2020）
+	"E1ABAD82-AE82-4968-AF26-C17665C2CD54",  # MateHumans To BlendShape（原包无文件）
+	"A261540B-B756-4D96-AE23-EAC876C1DE81",  # 魔方绑定（原包无文件）
 )
 FIXED_ZIP_TIME = (2026, 1, 1, 0, 0, 0)
 
@@ -87,14 +125,51 @@ def write_sha256_sidecar(asset_path):
 	return digest
 
 
-def should_skip_legacy(rel_posix):
-	# 第三方闭源插件（如 animBot / SHAPES）依赖纯 .pyc 分发，因此 LegacyHH 仅剥离本机授权记录文件，不得清理 .pyc/.pyo。
+def legacy_skip_reason(rel_posix, slim):
+	# 第三方闭源插件（如 animBot / SHAPES）依赖 Python 3 .pyc 分发，因此绝不泛删全部 .pyc/.pyo。
 	low = rel_posix.lower()
 	if any(low.endswith(sfx) for sfx in BLOCKED_LEGACY_SUFFIXES):
-		return True
+		return "license_data"
 	if any(marker in low for marker in BLOCKED_LEGACY_PATHS):
-		return True
-	return False
+		return "license_data"
+	if not slim:
+		return None
+	parts = PurePosixPath(low).parts
+	if any(seg in NON_WINDOWS_DIRS for seg in parts[:-1]) or low.endswith(NON_WINDOWS_EXTS):
+		return "non_windows"
+	if PRE_2022_DIR_RE.match(low) or MGTOOLS_OLD_PLUGIN_RE.match(low):
+		return "pre2022_binary"
+	if low.startswith("legacyhh/files/animbot_") and low.endswith("27.pyc"):
+		return "py27_bytecode"
+	for reason, prefix in OBSOLETE_PREFIXES:
+		if prefix.endswith("/"):
+			if low.startswith(prefix):
+				return reason
+		elif low == prefix:
+			return reason
+	return None
+
+
+def prune_legacy_database_bytes(raw_bytes):
+	"""从 LegacyHH/files/deploy/database.db 剔除已瘦身旧版与缺失文件空条目并整理空间。"""
+	fd, tmp_name = tempfile.mkstemp(prefix="zion-legacy-db-", suffix=".db")
+	os.close(fd)
+	try:
+		Path(tmp_name).write_bytes(raw_bytes)
+		con = sqlite3.connect(tmp_name)
+		try:
+			placeholders = ",".join("?" for _ in PRUNED_DB_UUIDS)
+			cur = con.execute(f"DELETE FROM PlugIn_Info WHERE UPPER(uuid) IN ({placeholders})", PRUNED_DB_UUIDS)
+			removed_plugins = cur.rowcount
+			con.execute(f"DELETE FROM Hotkey_Info WHERE UPPER(uuid) IN ({placeholders})", PRUNED_DB_UUIDS)
+			con.commit()
+			con.execute("VACUUM")
+		finally:
+			con.close()
+		return Path(tmp_name).read_bytes(), removed_plugins
+	finally:
+		if os.path.exists(tmp_name):
+			os.unlink(tmp_name)
 
 
 def write_zip_file(zf, src_path, arc_name):
@@ -163,9 +238,11 @@ def normalize_legacy_arc(raw_rel):
 	return "LegacyHH/" + "/".join(parts)
 
 
-def repack_from_zip(src_zip, dst_zip):
+def repack_from_zip(src_zip, dst_zip, slim):
 	kept = 0
-	stripped = []
+	kept_bytes = 0
+	stats = collections.defaultdict(lambda: [0, 0])
+	db_removed = 0
 	seen = set()
 	for info in src_zip.infolist():
 		if info.is_dir():
@@ -173,30 +250,40 @@ def repack_from_zip(src_zip, dst_zip):
 		arc = normalize_legacy_arc(info.filename)
 		if arc is None:
 			continue
-		if should_skip_legacy(arc):
-			stripped.append(arc)
+		reason = legacy_skip_reason(arc, slim)
+		if reason:
+			stats[reason][0] += 1
+			stats[reason][1] += info.file_size
 			continue
 		out_info = zipfile.ZipInfo(arc, date_time=info.date_time if info.date_time[0] >= 1980 else FIXED_ZIP_TIME)
 		out_info.compress_type = zipfile.ZIP_DEFLATED
-		with src_zip.open(info, "r") as reader, dst_zip.open(out_info, "w") as writer:
-			while True:
-				chunk = reader.read(4 * 1024 * 1024)
-				if not chunk:
-					break
-				writer.write(chunk)
+		if slim and arc.lower() == "legacyhh/files/deploy/database.db":
+			pruned, db_removed = prune_legacy_database_bytes(src_zip.read(info))
+			dst_zip.writestr(out_info, pruned)
+			kept_bytes += len(pruned)
+		else:
+			with src_zip.open(info, "r") as reader, dst_zip.open(out_info, "w") as writer:
+				while True:
+					chunk = reader.read(4 * 1024 * 1024)
+					if not chunk:
+						break
+					writer.write(chunk)
+			kept_bytes += info.file_size
 		seen.add(arc.lower())
 		kept += 1
-	return kept, stripped, seen
+	return kept, kept_bytes, stats, db_removed, seen
 
 
-def build_legacy_zip(legacy_source, legacy_version, out_dir):
+def build_legacy_zip(legacy_source, legacy_version, out_dir, slim):
 	src = Path(legacy_source)
 	if not src.exists():
 		raise FileNotFoundError(f"未找到 LegacySource：{src}")
 	zip_name = f"ZionDCCTools-Maya-LegacyHH-{legacy_version}-win64.zip"
 	zip_path = out_dir / zip_name
 	kept = 0
-	stripped = []
+	kept_bytes = 0
+	stats = collections.defaultdict(lambda: [0, 0])
+	db_removed = 0
 	seen = set()
 	with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6, allowZip64=True) as dst_zip:
 		if src.is_dir():
@@ -209,10 +296,21 @@ def build_legacy_zip(legacy_source, legacy_version, out_dir):
 					arc = normalize_legacy_arc(rel)
 					if arc is None:
 						continue
-					if should_skip_legacy(arc):
-						stripped.append(arc)
+					fsize = os.path.getsize(full)
+					reason = legacy_skip_reason(arc, slim)
+					if reason:
+						stats[reason][0] += 1
+						stats[reason][1] += fsize
 						continue
-					dst_zip.write(full, arc)
+					if slim and arc.lower() == "legacyhh/files/deploy/database.db":
+						pruned, db_removed = prune_legacy_database_bytes(Path(full).read_bytes())
+						out_info = zipfile.ZipInfo(arc, date_time=FIXED_ZIP_TIME)
+						out_info.compress_type = zipfile.ZIP_DEFLATED
+						dst_zip.writestr(out_info, pruned)
+						kept_bytes += len(pruned)
+					else:
+						dst_zip.write(full, arc)
+						kept_bytes += fsize
 					seen.add(arc.lower())
 					kept += 1
 		else:
@@ -221,22 +319,26 @@ def build_legacy_zip(legacy_source, legacy_version, out_dir):
 				if nested:
 					with outer.open(nested, "r") as inner_stream:
 						with zipfile.ZipFile(inner_stream, "r") as inner_zip:
-							kept, stripped, seen = repack_from_zip(inner_zip, dst_zip)
+							kept, kept_bytes, stats, db_removed, seen = repack_from_zip(inner_zip, dst_zip, slim)
 				else:
-					kept, stripped, seen = repack_from_zip(outer, dst_zip)
+					kept, kept_bytes, stats, db_removed, seen = repack_from_zip(outer, dst_zip, slim)
 	verify_legacy_markers(seen)
 	digest = write_sha256_sidecar(zip_path)
-	print(f"[PACK] legacy: {zip_name} ({kept} files, {zip_path.stat().st_size / 1048576:.2f} MB, stripped={len(stripped)}, sha256={digest})")
-	for item in stripped:
-		print(f"[PACK] stripped: {item}")
-	return {"name": zip_name, "size": zip_path.stat().st_size, "sha256": digest, "files": kept}
+	drop_files = sum(c for c, _ in stats.values())
+	drop_bytes = sum(s for _, s in stats.values())
+	mode = "slim" if slim else "full"
+	print(f"[PACK] legacy ({mode}): {zip_name} ({kept} files, uncompressed={kept_bytes / 1048576:.2f} MB, zip={zip_path.stat().st_size / 1048576:.2f} MB, dropped={drop_files} files / {drop_bytes / 1048576:.2f} MB, db_pruned={db_removed}, sha256={digest})")
+	for reason, (cnt, total) in sorted(stats.items(), key=lambda x: -x[1][1]):
+		print(f"[PACK]   -{reason:26s}: {cnt:5d} files | {total / 1048576:7.2f} MB")
+	return {"name": zip_name, "size": zip_path.stat().st_size, "uncompressedSize": kept_bytes, "sha256": digest, "files": kept}
 
 
 def main():
 	repo_root = Path(os.environ["ZION_PACK_REPO"])
 	version = os.environ["ZION_PACK_VERSION"]
 	legacy_source = os.environ.get("ZION_PACK_LEGACY_SOURCE", "")
-	legacy_version = os.environ.get("ZION_PACK_LEGACY_VERSION", "1.0.0")
+	legacy_version = os.environ.get("ZION_PACK_LEGACY_VERSION", "1.0.1")
+	slim_legacy = os.environ.get("ZION_PACK_SLIM_LEGACY", "1") != "0"
 	out_dir = Path(os.environ["ZION_PACK_OUT"])
 	git_commit = os.environ.get("ZION_PACK_COMMIT", "")
 
@@ -250,7 +352,7 @@ def main():
 		"assets": assets,
 	}
 	if legacy_source:
-		assets.append(build_legacy_zip(legacy_source, legacy_version, out_dir))
+		assets.append(build_legacy_zip(legacy_source, legacy_version, out_dir, slim_legacy))
 		manifest["legacyVersion"] = legacy_version
 
 	manifest_path = out_dir / "release.json"
@@ -267,6 +369,7 @@ $env:ZION_PACK_REPO = $repoRoot
 $env:ZION_PACK_VERSION = $Version
 $env:ZION_PACK_LEGACY_SOURCE = if ($LegacySource) { $LegacySource } else { "" }
 $env:ZION_PACK_LEGACY_VERSION = $LegacyVersion
+$env:ZION_PACK_SLIM_LEGACY = if ($KeepFullLegacy) { "0" } else { "1" }
 $env:ZION_PACK_OUT = $OutputDir
 $env:ZION_PACK_COMMIT = $gitCommit
 try {
@@ -275,5 +378,5 @@ try {
 		exit $LASTEXITCODE
 	}
 } finally {
-	Remove-Item Env:ZION_PACK_REPO, Env:ZION_PACK_VERSION, Env:ZION_PACK_LEGACY_SOURCE, Env:ZION_PACK_LEGACY_VERSION, Env:ZION_PACK_OUT, Env:ZION_PACK_COMMIT -ErrorAction SilentlyContinue
+	Remove-Item Env:ZION_PACK_REPO, Env:ZION_PACK_VERSION, Env:ZION_PACK_LEGACY_SOURCE, Env:ZION_PACK_LEGACY_VERSION, Env:ZION_PACK_SLIM_LEGACY, Env:ZION_PACK_OUT, Env:ZION_PACK_COMMIT -ErrorAction SilentlyContinue
 }
