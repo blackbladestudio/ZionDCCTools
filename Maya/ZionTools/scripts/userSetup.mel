@@ -1,0 +1,26 @@
+global proc ExecuteZionToolsEntryScript()
+{
+	string $moduleRoot = `getModulePath -moduleName "ZionTools"`;
+	string $initScript = $moduleRoot + "/scripts/ZionInitMenu.py";
+	string $pythonCmd = "import runpy; runpy.run_path(r'" + $initScript + "', run_name='__main__')";
+	python $pythonCmd;
+}
+evalDeferred "ExecuteZionToolsEntryScript()";
+
+global proc LoadZionPlugins()
+{
+	string $moduleRoot = `getModulePath -moduleName "ZionTools"`;
+	string $pluginDir = $moduleRoot + "/plugins";
+	if (`filetest -d $pluginDir`)
+	{
+		string $files[] = `getFileList -folder ($pluginDir + "/")`;
+		for ($f in $files)
+		{
+			if (`gmatch $f "*.mll"` || `gmatch $f "*.nll.dll"` || `gmatch $f "*.py"`)
+			{
+				catchQuiet(`loadPlugin ($pluginDir + "/" + $f)`);
+			}
+		}
+	}
+}
+evalDeferred "LoadZionPlugins()";

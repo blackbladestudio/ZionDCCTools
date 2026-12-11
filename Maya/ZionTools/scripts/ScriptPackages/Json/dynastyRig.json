@@ -1,0 +1,211 @@
+{
+    "mainJnt_locInfo":
+        {
+            "Root_M":["pelvis", [180, 0, 0]], "Spine1_M":["spine_01", [180, 0, 0]], "Spine2_M":["spine_02", [180, 0, 0]], "Chest_M":["spine_03", [180, 0, 0]],
+            "Neck_M":["neck_01", [180, 0, 0]], "NeckPart1_M":["neck_02", [180, 0, 0]], "Head_M":["head", [180, 0, 0]],
+            "Scapula_L":["clavicle_l", [180, 0, 180]],"Shoulder_L":["upperarm_l", [180, 0, 180]], "Elbow_L":["lowerarm_l", [180, 0, 180]],  "Wrist_L":["hand_l", [180, 0, 180]],
+            "ThumbFinger1_L":["thumb_01_l", [90, 0, 180]],"ThumbFinger2_L":["thumb_02_l", [90, 0, 180]],"ThumbFinger3_L":["thumb_03_l", [90, 0, 180]],
+            "IndexFinger1_L":["index_01_l", [90, 0, 180]],"IndexFinger2_L":["index_02_l", [90, 0, 180]],"IndexFinger3_L":["index_03_l", [90, 0, 180]],
+            "MiddleFinger1_L":["middle_01_l", [90, 0, 180]],"MiddleFinger2_L":["middle_02_l", [90, 0, 180]],"MiddleFinger3_L":["middle_03_l", [90, 0, 180]],
+            "RingFinger1_L":["ring_01_l", [90, 0, 180]],"RingFinger2_L":["ring_02_l", [90, 0, 180]],"RingFinger3_L":["ring_03_l", [90, 0, 180]],
+            "PinkyFinger1_L":["pinky_01_l", [90, 0, 180]],"PinkyFinger2_L":["pinky_02_l", [90, 0, 180]],"PinkyFinger3_L":["pinky_03_l", [90, 0, 180]],
+            "Hip_L":["thigh_l", [0, 0, 0]],"Knee_L":["calf_l", [0, 0, 0]],"Ankle_L":["foot_l", [0, 0, 0]], "Toes_L":["ball_l", [0, 0, 180]], "ToesEnd_L":["toe_l", [0, 0, 180]],
+            "Scapula_R":["clavicle_r", [180, 0, 180]],"Shoulder_R":["upperarm_r", [180, 0, 180]], "Elbow_R":["lowerarm_r", [180, 0, 180]],  "Wrist_R":["hand_r", [180, 0, 180]],
+            "ThumbFinger1_R":["thumb_01_r", [90, 0, 180]],"ThumbFinger2_R":["thumb_02_r", [90, 0, 180]],"ThumbFinger3_R":["thumb_03_r", [90, 0, 180]],
+            "IndexFinger1_R":["index_01_r", [90, 0, 180]],"IndexFinger2_R":["index_02_r", [90, 0, 180]],"IndexFinger3_R":["index_03_r", [90, 0, 180]],
+            "MiddleFinger1_R":["middle_01_r", [90, 0, 180]],"MiddleFinger2_R":["middle_02_r", [90, 0, 180]],"MiddleFinger3_R":["middle_03_r", [90, 0, 180]],
+            "RingFinger1_R":["ring_01_r", [90, 0, 180]],"RingFinger2_R":["ring_02_r", [90, 0, 180]],"RingFinger3_R":["ring_03_r", [90, 0, 180]],
+            "PinkyFinger1_R":["pinky_01_r", [90, 0, 180]],"PinkyFinger2_R":["pinky_02_r", [90, 0, 180]],"PinkyFinger3_R":["pinky_03_r", [90, 0, 180]],
+            "Hip_R":["thigh_r", [0, 0, 0]],"Knee_R":["calf_r", [0, 0, 0]],"Ankle_R":["foot_r", [0, 0, 0]], "Toes_R":["ball_r", [0, 0, 180]], "ToesEnd_R":["toe_r", [0, 0, 180]],
+            "ShoulderPart1_L":["upperarm_twist_01_l", [180, 0, 180]], "ElbowPart1_L":["lowerarm_twist_01_l", [180, 0, 180]],
+             "ShoulderPart2_L":["upperarm_twist_02_l", [180, 0, 180]],"ElbowPart2_L":["lowerarm_twist_02_l", [180, 0, 180]],
+            "HipPart1_L":["thigh_twist_01_l", [0, 0, 0]], "KneePart1_L":["calf_twist_01_l",[0, 0, 0]],
+            "ShoulderPart1_R":["upperarm_twist_01_r", [180, 0, 180]], "ElbowPart1_R":["lowerarm_twist_01_r", [180, 0, 180]],
+            "ShoulderPart2_R":["upperarm_twist_02_r", [180, 0, 180]], "ElbowPart2_R":["lowerarm_twist_02_r", [180, 0, 180]],
+            "HipPart1_R":["thigh_twist_01_r", [0, 0, 0]], "KneePart1_R":["calf_twist_01_r", [0, 0, 0]]
+        },
+    "mainJnt_Hierarchy":
+        {
+            "root":["pelvis"], 
+            "pelvis":["spine_01", "thigh_l", "thigh_r"], 
+            "spine_01":["spine_02"], 
+            "spine_02":["spine_03"], 
+            "spine_03":["neck_01", "clavicle_l", "clavicle_r"], 
+            "neck_01":["neck_02"], 
+            "neck_02":["head"], 
+            "clavicle_l":["upperarm_l"], 
+            "clavicle_r":["upperarm_r"],
+            "upperarm_l":["lowerarm_l","upperarm_twist_01_l","upperarm_twist_02_l"],
+            "upperarm_r":["lowerarm_r","upperarm_twist_01_r","upperarm_twist_02_r"],
+            "lowerarm_l":["hand_l","lowerarm_twist_01_l","lowerarm_twist_02_l"],
+            "lowerarm_r":["hand_r","lowerarm_twist_01_r","lowerarm_twist_02_r"],        
+            "hand_l":["thumb_01_l", "index_01_l", "middle_01_l", "ring_01_l", "pinky_01_l"],
+            "hand_r":["thumb_01_r", "index_01_r", "middle_01_r", "ring_01_r", "pinky_01_r"],
+            "thumb_01_l":["thumb_02_l"], "thumb_02_l":["thumb_03_l"],
+            "thumb_01_r":["thumb_02_r"], "thumb_02_r":["thumb_03_r"],
+            "index_01_l":["index_02_l"], "index_02_l":["index_03_l"],
+            "index_01_r":["index_02_r"], "index_02_r":["index_03_r"],
+            "middle_01_l":["middle_02_l"], "middle_02_l":["middle_03_l"], 
+            "middle_01_r":["middle_02_r"], "middle_02_r":["middle_03_r"], 
+            "ring_01_l":["ring_02_l"], "ring_02_l":["ring_03_l"], 
+            "ring_01_r":["ring_02_r"], "ring_02_r":["ring_03_r"], 
+            "pinky_01_l":["pinky_02_l"], "pinky_02_l":["pinky_03_l"],
+            "pinky_01_r":["pinky_02_r"], "pinky_02_r":["pinky_03_r"], 
+            "thigh_l":["calf_l", "thigh_twist_01_l"],
+            "thigh_r":["calf_r", "thigh_twist_01_r"],          
+            "calf_l":["foot_l", "calf_twist_01_l"],
+            "calf_r":["foot_r", "calf_twist_01_r"],
+            "foot_l":["ball_l"],
+            "foot_r":["ball_r"],
+            "ball_l":["toe_l"],
+            "ball_r":["toe_r"]    
+        },
+    "modify_locInfo":
+        {            
+            "ShouldermiddleSlider3_L":["upperarm_out_l", [180.0, 0, 180]], 
+            "ElbowmiddleSlider0_L":["lowerarm_bck_l",  [90.0, 0, 180]], "ElbowmiddleSlider2_L":["lowerarm_fwd_l", [-90.0, 0, 180]],
+            "WristmiddleSlider1_L":["wrist_inner_l", [90, 0, 180]], "WristmiddleSlider3_L":["wrist_outer_l", [180, 0, 180]],
+            "HipmiddleSlider0_L":["thigh_bck_l", [-90, 0, 0]], "HipmiddleSlider2_L":["thigh_fwd_l", [90, 0, 0]], "HipmiddleSlider3_L":["thigh_out_l", [180, 0, 0]],
+            "KneemiddleSlider0_L":["calf_kneeBack_l", [-90, 0, 0]], "KneemiddleSlider2_L":["calf_knee_l", [90, 0, 0]],
+            "AnklemiddleSlider0_L":["ankle_bck_l", [-90, 0, 0]], "AnklemiddleSlider2_L":["ankle_fwd_l", [90, 0, 0]],
+            "ShouldermiddleSlider3_R":["upperarm_out_r", [180.0, 0, 180]],
+            "ElbowmiddleSlider0_R":["lowerarm_bck_r", [90.0, 0, 180]], "ElbowmiddleSlider2_R":["lowerarm_fwd_r", [-90.0, 0, 180]],
+            "WristmiddleSlider1_R":["wrist_inner_r", [90, 0, 180]], "WristmiddleSlider3_R":["wrist_outer_r", [180, 0, 180]],
+            "HipmiddleSlider0_R":["thigh_bck_r", [-90, 0, 0]], "HipmiddleSlider2_R":["thigh_fwd_r", [90, 0, 0]],"HipmiddleSlider3_R":["thigh_out_r", [180, 0, 0]],
+            "KneemiddleSlider0_R":["calf_kneeBack_r", [-90, 0, 0]], "KneemiddleSlider2_R":["calf_knee_r", [90, 0, 0]],
+            "AnklemiddleSlider0_R":["ankle_bck_r", [90.0, 0, 180]], "AnklemiddleSlider2_R":["ankle_fwd_r", [90, 0, 0]]
+        },
+    "modify_contrast":
+        {
+            "ShoulderSlider3_L":["upperarm_out_l", [0.0, 180.0, 0.0]], 
+            "ElbowSlider0_L":["lowerarm_bck_l",  [90.0, 0.0, 180.0]], "ElbowSlider2_L":["lowerarm_fwd_l", [90.0, 180.0, 0.0]],
+            "WristSlider1_L":["wrist_inner_l", [0.0, 0.0, 180.0]], "WristSlider3_L":["wrist_outer_l", [0.0, 180.0, 0.0]],
+            "HipSlider0_L":["thigh_bck_l", [-90.0, 0.0, 0.0]], "HipSlider2_L":["thigh_fwd_l", [90.0, 0.0, 0.0]], "HipSlider3_L":["thigh_out_l", [180.0, 0.0, 0.0]],
+            "KneeSlider0_L":["calf_kneeBack_l", [-90.0, 0.0, 0.0]], "KneeSlider2_L":["calf_knee_l", [90.0, 0.0, 0.0]],
+            "AnkleSlider0_L":["ankle_bck_l", [-90.0, 0.0, 0.0]], "AnkleSlider2_L":["ankle_fwd_l", [90.0, 0.0, 0.0]],
+            "ShoulderSlider1_R":["upperarm_out_r", [0.0, 180.0, 0.0]],
+            "ElbowSlider2_R":["lowerarm_bck_r", [90.0, 0.0, 180.0]], "ElbowSlider0_R":["lowerarm_fwd_r", [-90.0, 0.0, 180.0]],
+            "WristSlider3_R":["wrist_inner_r", [0.0, 0.0, 180.0]], "WristSlider1_R":["wrist_outer_r", [0.0, 180.0, 0.0]],
+            "HipSlider2_R":["thigh_bck_r", [-90.0, 0.0, 0.0]], "HipSlider0_R":["thigh_fwd_r", [90.0, 0.0, 0.0]],"HipSlider1_R":["thigh_out_r", [180.0, 0.0, 0.0]],
+            "KneeSlider2_R":["calf_kneeBack_r", [-90.0, 0.0, 0.0]], "KneeSlider0_R":["calf_knee_r", [90.0, 0.0, 0.0]],
+            "AnkleSlider2_R":["ankle_bck_r", [-90.0, 0.0, 0.0]], "AnkleSlider0_R":["ankle_fwd_r", [180.0, 0.0, 0.0]]
+        },
+    "modify_hierarchy":
+        {
+            "upperarm_l":["upperarm_out_l"], 
+            "lowerarm_l":["lowerarm_bck_l", "lowerarm_fwd_l"], 
+            "hand_l":["wrist_inner_l", "wrist_outer_l"],
+            "thigh_l":["thigh_bck_l", "thigh_fwd_l", "thigh_out_l"],
+            "calf_l":["calf_kneeBack_l", "calf_knee_l"],
+            "foot_l":["ankle_bck_l", "ankle_fwd_l"],
+            "upperarm_r":["upperarm_out_r"], 
+            "lowerarm_r":["lowerarm_bck_r", "lowerarm_fwd_r"], 
+            "hand_r":["wrist_inner_r", "wrist_outer_r"],
+            "thigh_r":["thigh_bck_r", "thigh_fwd_r", "thigh_out_r"],
+            "calf_r":["calf_kneeBack_r", "calf_knee_r"],
+            "foot_r":["ankle_bck_r", "ankle_fwd_r"]
+        },
+    "weaponJoint":
+        {
+            "hand_l":"weapon_l","hand_r":"weapon_r", "spine_03":"spine_03_weapon"
+        },
+    "ikJoint":
+        {
+            "root":["ik_foot_root", "ik_hand_root"],
+            "hand_r":["ik_hand_gun", "ik_hand_r"],
+            "hand_l":["ik_hand_l"],
+            "foot_r":["ik_foot_r"],
+            "foot_l":["ik_foot_l"]
+        },
+    "ik_Hierarchy":
+        {
+            "root":["ik_foot_root", "ik_hand_root"],
+            "ik_foot_root":["ik_foot_l", "ik_foot_r"],
+            "ik_hand_root":["ik_hand_gun"],
+            "ik_hand_gun":["ik_hand_l", "ik_hand_r"]
+        },
+    "sort_Selection":
+        {
+            "skinJnt":
+            [
+                "pelvis", "spine_01", "spine_02", "spine_03", "neck_01", "neck_02", "head", 
+                "clavicle_l", "upperarm_l", "upperarm_twist_01_l", "lowerarm_twist_01_l", "lowerarm_l", "hand_l", 
+                "thumb_01_l", "thumb_02_l", "thumb_03_l", 
+                "index_01_l", "index_02_l", "index_03_l", 
+                "middle_01_l", "middle_02_l", "middle_03_l", 
+                "ring_01_l", "ring_02_l", "ring_03_l", 
+                "pinky_01_l", "pinky_02_l", "pinky_03_l",  
+                "clavicle_r", "upperarm_r", "upperarm_twist_01_r", "lowerarm_r", "lowerarm_twist_01_r", "hand_r", 
+                "thumb_01_r", "thumb_02_r", "thumb_03_r", 
+                "index_01_r", "index_02_r", "index_03_r", 
+                "middle_01_r", "middle_02_r", "middle_03_r", 
+                "ring_01_r", "ring_02_r", "ring_03_r", 
+                "pinky_01_r", "pinky_02_r", "pinky_03_r", 
+                "thigh_l", "thigh_twist_01_l", "calf_l", "calf_twist_01_l", "foot_l", "ball_l", "toe_l",   
+                "thigh_r", "thigh_twist_01_r", "calf_r", "calf_twist_01_r", "foot_r", "ball_r", "toe_r",
+                "upperarm_out_l", "lowerarm_fwd_l", "lowerarm_bck_l", "wrist_inner_l", "wrist_outer_l", 
+                "upperarm_out_r", "lowerarm_fwd_r", "lowerarm_bck_r", "wrist_inner_r", "wrist_outer_r", 
+                "thigh_fwd_l", "thigh_out_l", "thigh_bck_l", "calf_knee_l", "calf_kneeBack_l", "ankle_fwd_l", "ankle_bck_l", 
+                "thigh_fwd_r", "thigh_out_r", "thigh_bck_r", "calf_knee_r", "calf_kneeBack_r", "ankle_fwd_r", "ankle_bck_r"
+            ],
+            "advCage":
+            [
+                "Shoulder_L_middleProfile", "Elbow_L_middleProfile", "Wrist_L_middleProfile", "Hip_L_middleProfile", "Knee_L_middleProfile", "Ankle_L_middleProfile",
+                "Shoulder_R_middleProfile", "Elbow_R_middleProfile","Wrist_R_middleProfile", "Hip_R_middleProfile", "Knee_R_middleProfile", "Ankle_R_middleProfile"
+            ],
+            "modifyJnt":
+            [
+                "lowerarm_bck_r", "ankle_fwd_l", "wrist_inner_r", "lowerarm_fwd_l", "upperarm_out_l", "calf_kneeBack_r", "thigh_bck_l", "thigh_out_l", "wrist_inner_l",
+                "thigh_fwd_r", "ankle_bck_l", "lowerarm_fwd_r", "upperarm_out_r", "thigh_bck_r", "wrist_outer_l", "wrist_outer_r", "ankle_fwd_r", "calf_knee_l", 
+                "calf_knee_r", "thigh_out_r", "thigh_fwd_l", "calf_kneeBack_l", "ankle_bck_r", "lowerarm_bck_l" 
+            ]
+        },
+    "humanIK_Bones":
+        {
+            "Hips":"pelvis", 
+            "LeftUpLeg":"thigh_l", "LeftLeg":"calf_l", "LeftFoot":"foot_l",
+            "RightUpLeg":"thigh_r", "RightLeg":"calf_r", "RightFoot":"foot_r",
+            "Spine":"spine_01", 
+            "LeftArm":"upperarm_l", "LeftForeArm":"lowerarm_l", "LeftHand":"hand_l", 
+            "RightArm":"upperarm_r", "RightForeArm":"lowerarm_r", "RightHand":"hand_r",
+            "Head":"head", 
+            "LeftToeBase":"ball_l",
+            "RightToeBase":"ball_r", 
+            "LeftShoulder":"clavicle_l", "RightShoulder":"clavicle_r",
+            "Neck":"neck_01", "Spine1":"spine_02", "Spine2":"spine_03",               
+            "LeftHandThumb1":"thumb_01_l", "LeftHandThumb2":"thumb_02_l", "LeftHandThumb3":"thumb_03_l", 
+            "LeftHandIndex1":"index_01_l", "LeftHandIndex2":"index_02_l", "LeftHandIndex3":"index_03_l", 
+            "LeftHandMiddle1":"middle_01_l", "LeftHandMiddle2":"middle_02_l", "LeftHandMiddle3":"middle_03_l", 
+            "LeftHandRing1":"ring_01_l", "LeftHandRing2":"ring_02_l", "LeftHandRing3":"ring_03_l", 
+            "LeftHandPinky1":"pinky_01_l", "LeftHandPinky2":"pinky_02_l", "LeftHandPinky3":"pinky_03_l",              
+            "RightHandThumb1":"thumb_01_r", "RightHandThumb2":"thumb_02_r", "RightHandThumb3":"thumb_03_r", 
+            "RightHandIndex1":"index_01_r", "RightHandIndex2":"index_02_r", "RightHandIndex3":"index_03_r", 
+            "RightHandMiddle1":"middle_01_r", "RightHandMiddle2":"middle_02_r", "RightHandMiddle3":"middle_03_r", 
+            "RightHandRing1":"ring_01_r", "RightHandRing2":"ring_02_r", "RightHandRing3":"ring_03_r", 
+            "RightHandPinky1":"pinky_01_r", "RightHandPinky2":"pinky_02_r", "RightHandPinky3":"pinky_03_r"
+        },
+    "humanIK_Controls":
+        {
+            "Hips":"RootX_M", 
+            "LeftUpLeg":"FKHip_L", "LeftLeg":"FKKnee_L", "LeftFoot":"FKAnkle_L",
+            "RightUpLeg":"FKHip_R", "RightLeg":"FKKnee_R", "RightFoot":"FKAnkle_R",
+            "Spine":"FKSpine1_M", 
+            "LeftArm":"FKShoulder_L", "LeftForeArm":"FKElbow_L", "LeftHand":"FKWrist_L", 
+            "RightArm":"FKShoulder_R", "RightForeArm":"FKElbow_R", "RightHand":"FKWrist_R",
+            "Head":"FKHead_M", 
+            "LeftToeBase":"FKToes_L",
+            "RightToeBase":"FKToes_R", 
+            "LeftShoulder":"FKScapula_L", "RightShoulder":"FKScapula_R",
+            "Neck":"FKNeck_M", "Spine1":"FKSpine2_M", "Spine2":"FKChest_M",               
+            "LeftHandThumb1":"FKThumbFinger1_L", "LeftHandThumb2":"FKThumbFinger2_L", "LeftHandThumb3":"FKThumbFinger3_L", 
+            "LeftHandIndex1":"FKIndexFinger1_L", "LeftHandIndex2":"FKIndexFinger2_L", "LeftHandIndex3":"FKIndexFinger3_L", 
+            "LeftHandMiddle1":"FKMiddleFinger1_L", "LeftHandMiddle2":"FKMiddleFinger2_L", "LeftHandMiddle3":"FKMiddleFinger3_L", 
+            "LeftHandRing1":"FKRingFinger1_L", "LeftHandRing2":"FKRingFinger2_L", "LeftHandRing3":"FKRingFinger3_L", 
+            "LeftHandPinky1":"FKPinkyFinger1_L", "LeftHandPinky2":"FKPinkyFinger2_L", "LeftHandPinky3":"FKPinkyFinger3_L",              
+            "RightHandThumb1":"FKThumbFinger1_R", "RightHandThumb2":"FKThumbFinger2_R", "RightHandThumb3":"FKThumbFinger3_R", 
+            "RightHandIndex1":"FKIndexFinger1_R", "RightHandIndex2":"FKIndexFinger2_R", "RightHandIndex3":"FKIndexFinger3_R", 
+            "RightHandMiddle1":"FKMiddleFinger1_R", "RightHandMiddle2":"FKMiddleFinger2_R", "RightHandMiddle3":"FKMiddleFinger3_R", 
+            "RightHandRing1":"FKRingFinger1_R", "RightHandRing2":"FKRingFinger2_R", "RightHandRing3":"FKRingFinger3_R", 
+            "RightHandPinky1":"FKPinkyFinger1_R", "RightHandPinky2":"FKPinkyFinger2_R", "RightHandPinky3":"FKPinkyFinger3_R"
+        }
+}

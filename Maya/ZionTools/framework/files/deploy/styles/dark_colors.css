@@ -1,0 +1,116 @@
+QFrame#mainFrame{
+	background:#373737; border-radius:10px; border: 1px solid #555555;
+}
+
+QFrame#about_frame{
+	background:#373737; border-radius:10px; border: 1px solid #555555;
+}
+
+QFrame#editHelp_frame{
+	background:#373737; border-radius:10px; border: 1px solid #555555;
+}
+
+QFrame#encryptor_frame{
+	background:#373737; border-radius:10px; border: 1px solid #555555;
+}
+
+QFrame#info_frame{
+	background:#373737; border-radius:10px; border: 1px solid #555555;
+}
+
+QFrame#newScript_frame{
+	background:#373737; border-radius:10px; border: 1px solid #555555;
+}
+
+QFrame#settings_frame{
+	background:#373737; border-radius:10px; border: 1px solid #555555;
+}
+
+QFrame#demo_frame{
+	background:#373737; border-radius:10px; border: 1px solid #555555;
+}
+
+QWidget#widget_search{
+	background:#2f2f2f; border-radius:2px;
+}
+QWidget#widget_toolBox{
+	background:#2f2f2f; border-radius:2px;
+}
+
+QMenuBar{
+	 background:#373737;
+}
+
+QToolButton#quit_button{
+	border-radius:2px;
+	max-height: 24px;
+	max-width: 24px;
+}
+QToolButton#quit_button:hover{
+	background-color: #5d5d5d;
+}
+QToolButton#quit_button:pressed{
+	background-color: #bdbdbd;
+}
+
+QToolBar{
+    spacing:6px;
+}
+
+QToolButton{
+	border-radius:2px;
+}
+QToolButton:hover{
+	background-color: #5d5d5d;
+}
+QToolButton:pressed{
+	background-color: #bdbdbd;
+}
+
+QToolBar
+{
+	min-height:36px;
+    border: none;
+    spacing:6px;
+    background : transparent;
+}
+
+QToolBox{
+	background:#2f2f2f;
+	border-radius:2px;
+}
+
+QToolBox::tab{
+	background:#282828;
+	border-radius:2px;
+	padding-left:10px;
+}
+
+QToolBox::tab:selected{
+	background:#191919; 
+}
+
+QProgressBar#progressBar_msg{
+	border:none;
+    background:#bdbdbd;
+	border-radius:0px;
+    max-height:3px;
+}
+
+QProgressBar#progressBar_msg:chunk{
+    background-color:#007acc;
+    border-radius:0px;
+}
+
+QProgressBar#progressBar{
+	border:none;
+    background:#bdbdbd;
+	border-radius:0px;
+    max-height:12px;
+}
+
+QProgressBar#progressBar:chunk{
+    background-color:#007acc;
+    border-radius:0px;
+}
+

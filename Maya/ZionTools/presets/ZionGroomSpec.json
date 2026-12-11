@@ -1,0 +1,63 @@
+{
+	"version": "1.0",
+	"default_preset": "Boss_Part",
+	"presets": {
+		"Boss_Part": {
+			"label": "大型 Boss 单个部位",
+			"recommended_strands_min": 10000,
+			"recommended_strands_max": 40000,
+			"max_strands": 50000,
+			"recommended_cv_max": 16,
+			"max_cv_per_strand": 20,
+			"min_guide_ratio_pct": 3.0,
+			"max_guide_ratio_pct": 8.0,
+			"auto_guide_ratio_pct": 5.0,
+			"max_bbox_extent_cm": 1000.0,
+			"max_bbox_volume_m3": 600.0,
+			"max_root_mesh_dist_cm": 3.0,
+			"default_root_width_cm": 0.8,
+			"default_tip_width_cm": 0.15,
+			"bake_ue_zup": true,
+			"require_groom_group_id": true,
+			"require_groom_guide": true
+		},
+		"Hero_Human": {
+			"label": "主角 / 关键人形头",
+			"recommended_strands_min": 20000,
+			"recommended_strands_max": 50000,
+			"max_strands": 65000,
+			"recommended_cv_max": 16,
+			"max_cv_per_strand": 20,
+			"min_guide_ratio_pct": 3.0,
+			"max_guide_ratio_pct": 8.0,
+			"auto_guide_ratio_pct": 5.0,
+			"max_bbox_extent_cm": 150.0,
+			"max_bbox_volume_m3": 1.5,
+			"max_root_mesh_dist_cm": 1.0,
+			"default_root_width_cm": 0.08,
+			"default_tip_width_cm": 0.02,
+			"bake_ue_zup": true,
+			"require_groom_group_id": true,
+			"require_groom_guide": true
+		},
+		"Monster_Accessory": {
+			"label": "普通怪 / 局部毛饰",
+			"recommended_strands_min": 5000,
+			"recommended_strands_max": 20000,
+			"max_strands": 30000,
+			"recommended_cv_max": 10,
+			"max_cv_per_strand": 16,
+			"min_guide_ratio_pct": 3.0,
+			"max_guide_ratio_pct": 8.0,
+			"auto_guide_ratio_pct": 5.0,
+			"max_bbox_extent_cm": 300.0,
+			"max_bbox_volume_m3": 20.0,
+			"max_root_mesh_dist_cm": 2.0,
+			"default_root_width_cm": 0.25,
+			"default_tip_width_cm": 0.05,
+			"bake_ue_zup": true,
+			"require_groom_group_id": true,
+			"require_groom_guide": true
+		}
+	}
+}

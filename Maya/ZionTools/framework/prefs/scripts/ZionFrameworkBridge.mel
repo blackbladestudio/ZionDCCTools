@@ -1,0 +1,27 @@
+// Native framework API compatibility. User-facing entries are ZionTools only.
+// Adapted from the HH_TOOLS V1.61 panel catalog bridge layout.
+global proc string GET_HAHA_PATH ()
+{
+    return getenv("HAHA_PATH");
+}
+global proc HAHADeleteMenu ()
+{
+    if (`menu -ex HAHA_TOOLS_MENU`) deleteUI -m HAHA_TOOLS_MENU;
+    if (`menuItem -ex HAHA_TOOLS_MENUITEM`) deleteUI -mi HAHA_TOOLS_MENUITEM;
+    if (`iconTextButton -ex HAHA_TOOLS_ICONBUTTON`) deleteUI HAHA_TOOLS_ICONBUTTON;
+}
+global proc HAHACreateMenuItem ()
+{
+    // Deferred legacy startup calls cannot resurrect a toolbox after uninstall.
+    python("import ZionInitMenu; ZionInitMenu.init_zion_tool_menu()");
+}
+global proc EXECUTE_HAHA_TOOLS ()
+{
+    python("import Zion_ToolsMenu; Zion_ToolsMenu.open_hh()");
+}
+global proc float MayaVersionAsFloat ()
+{
+    if (`exists getApplicationVersionAsFloat`) return `getApplicationVersionAsFloat`;
+    string $version = `about -v`;
+    return (float)$version;
+}

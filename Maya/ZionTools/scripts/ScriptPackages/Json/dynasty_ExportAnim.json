@@ -1,0 +1,165 @@
+{
+    "hierarchyJoint":
+        {
+            "root":["pelvis", "ik_foot_root", "ik_hand_root"], 
+            "ik_foot_root":["ik_foot_l", "ik_foot_r"],
+            "ik_hand_root":["ik_hand_gun"],
+            "ik_hand_gun":["ik_hand_l", "ik_hand_r"],
+            "pelvis":["spine_01", "thigh_l", "thigh_r"], 
+            "spine_01":["spine_02"], 
+            "spine_02":["spine_03"], 
+            "spine_03":["neck_01", "clavicle_l", "clavicle_r", "spine_03_weapon", "wing01_l", "wing01_r"], 
+            "neck_01":["neck_02"], 
+            "neck_02":["head"], 
+            "clavicle_l":["upperarm_l"], 
+            "clavicle_r":["upperarm_r"],
+            "upperarm_l":["lowerarm_l","upperarm_twist_01_l", "upperarm_out_l"], 
+            "upperarm_r":["lowerarm_r","upperarm_twist_01_r", "upperarm_out_r"],
+            "lowerarm_l":["hand_l","lowerarm_twist_01_l", "lowerarm_fwd_l","lowerarm_bck_l", "Ezio_L_Dagger_D01"],
+            "lowerarm_r":["hand_r","lowerarm_twist_01_r", "lowerarm_fwd_r","lowerarm_bck_r"],        
+            "hand_l":["thumb_01_l", "index_01_l", "middle_01_l", "ring_01_l", "pinky_01_l", "wrist_outer_l","wrist_inner_l", "weapon_l"],
+            "hand_r":["thumb_01_r", "index_01_r", "middle_01_r", "ring_01_r", "pinky_01_r", "wrist_outer_r","wrist_inner_r", "weapon_r"],
+            "thumb_01_l":["thumb_02_l"], "thumb_02_l":["thumb_03_l"],
+            "thumb_01_r":["thumb_02_r"], "thumb_02_r":["thumb_03_r"],
+            "index_01_l":["index_02_l"], "index_02_l":["index_03_l"],
+            "index_01_r":["index_02_r"], "index_02_r":["index_03_r"],
+            "middle_01_l":["middle_02_l"], "middle_02_l":["middle_03_l"],
+            "middle_01_r":["middle_02_r"], "middle_02_r":["middle_03_r"], 
+            "ring_01_l":["ring_02_l"], "ring_02_l":["ring_03_l"], 
+            "ring_01_r":["ring_02_r"], "ring_02_r":["ring_03_r"], 
+            "pinky_01_l":["pinky_02_l"], "pinky_02_l":["pinky_03_l"],
+            "pinky_01_r":["pinky_02_r"], "pinky_02_r":["pinky_03_r"], 
+            "thigh_l":["calf_l", "thigh_twist_01_l","thigh_fwd_l","thigh_out_l","thigh_bck_l"],
+            "thigh_r":["calf_r", "thigh_twist_01_r", "thigh_fwd_r","thigh_out_r","thigh_bck_r"],          
+            "calf_l":["foot_l", "calf_twist_01_l","calf_knee_l","calf_kneeBack_l"],
+            "calf_r":["foot_r", "calf_twist_01_r", "calf_knee_r","calf_kneeBack_r"],
+            "foot_l":["ball_l", "ankle_fwd_l", "ankle_bck_l"],
+            "foot_r":["ball_r", "ankle_fwd_r", "ankle_bck_r"],
+            "ball_l":["toe_l"],
+            "ball_r":["toe_r"]
+        },
+    "weaponJoint":
+        {
+            "hand_l":"weapon_l","hand_r":"weapon_r", "spine_03":"spine_03_weapon"
+        },
+    "ikJoint":
+        {
+            "root":["ik_foot_root", "ik_hand_root"],
+            "hand_r":["ik_hand_gun", "ik_hand_r"],
+            "hand_l":["ik_hand_l"],
+            "foot_r":["ik_foot_r"],
+            "foot_l":["ik_foot_l"]
+        },
+    "ik_Parent":
+        {
+            
+            "hand_r":["ik_hand_gun"],
+            "hand_l":["ik_hand_l"],
+            "foot_r":["ik_foot_r"],
+            "foot_l":["ik_foot_l"]
+        },
+    "ik_hierarchy":
+        {
+            "root":["ik_foot_root", "ik_hand_root"],
+            "ik_foot_root":["ik_foot_l", "ik_foot_r"],
+            "ik_hand_root":["ik_hand_gun"],
+            "ik_hand_gun":["ik_hand_l", "ik_hand_r"]
+        },
+    "FKControl":
+        [
+            "FKHead_M",
+            "FKScapula_L", "FKShoulder_L", "FKElbow_L", "FKWrist_L", "FKScapula_R", "FKShoulder_R", "FKElbow_R", "FKWrist_R",
+            "FKHip_L", "FKKnee_L", "FKAnkle_L", "FKToes_L",
+            "FKHip_R", "FKKnee_R", "FKAnkle_R", "FKToes_R"
+        ],
+    "anim_skeleton":
+        [
+        "root", "pelvis", "spine_01", "spine_02", "spine_03", "neck_01", "neck_02", "head", 
+        "clavicle_l", "upperarm_l", "upperarm_twist_01_l", "lowerarm_twist_01_l", "lowerarm_l", "hand_l", 
+        "thumb_01_l", "thumb_02_l", "thumb_03_l", 
+        "index_00_l", "index_01_l", "index_02_l", "index_03_l", 
+        "middle_00_l", "middle_01_l", "middle_02_l", "middle_03_l", 
+        "ring_00_l", "ring_01_l", "ring_02_l", "ring_03_l", 
+        "pinky_00_l", "pinky_01_l", "pinky_02_l", "pinky_03_l",  
+        "clavicle_r", "upperarm_r", "upperarm_twist_01_r", "lowerarm_r", "lowerarm_twist_01_r", "hand_r", 
+        "thumb_01_r", "thumb_02_r", "thumb_03_r", 
+        "index_00_r", "index_01_r", "index_02_r", "index_03_r", 
+        "middle_00_r", "middle_01_r", "middle_02_r", "middle_03_r", 
+        "ring_00_r", "ring_01_r", "ring_02_r", "ring_03_r", 
+        "pinky_00_r", "pinky_01_r", "pinky_02_r", "pinky_03_r", 
+        "thigh_l", "thigh_twist_01_l", "calf_l", "calf_twist_01_l", "foot_l", "ball_l", "toe_l",   
+        "thigh_r", "thigh_twist_01_r", "calf_r", "calf_twist_01_r", "foot_r", "ball_r", "toe_r",
+        "upperarm_out_l", "lowerarm_fwd_l", "lowerarm_bck_l", "wrist_inner_l", "wrist_outer_l", 
+        "upperarm_out_r", "lowerarm_fwd_r", "lowerarm_bck_r", "wrist_inner_r", "wrist_outer_r", 
+        "thigh_fwd_l", "thigh_out_l", "thigh_bck_l", "calf_knee_l", "calf_kneeBack_l", "ankle_fwd_l", "ankle_bck_l", 
+        "thigh_fwd_r", "thigh_out_r", "thigh_bck_r", "calf_knee_r", "calf_kneeBack_r", "ankle_fwd_r", "ankle_bck_r",
+        "ik_foot_root", "ik_hand_root", "ik_hand_gun", "ik_hand_r", "ik_hand_l", "ik_foot_r", "ik_foot_l",
+        "weapon_l", "weapon_r", "spine_03_weapon"
+        ],
+    "sunBird_skeleton":
+        {
+            "wing01_l":["wing02_l", "wing01_A01_l"], 
+            "wing02_l":["wing03_l", "wing02_A01_l", "wing02_B01_l"],
+            "wing03_l":["wing04_l", "wing03_A01_l", "wing03_B01_l"],
+            "wing04_l":["wing05_l", "wing04_A01_l", "wing04_B01_l"],
+            "wing05_l":["wing05_A01_l", "wing05_B01_l", "wing05_C01_l"],
+            "wing01_A01_l":["wing01_A02_l"],
+            "wing02_A01_l":["wing02_A02_l"], "wing02_A02_l":["wing02_A03_l"], "wing02_A03_l":["wing02_A04_l"],
+            "wing02_B01_l":["wing02_B02_l"], "wing02_B02_l":["wing02_B03_l"], "wing02_B03_l":["wing02_B04_l"],
+            "wing03_A01_l":["wing03_A02_l"], "wing03_A02_l":["wing03_A03_l"], "wing03_A03_l":["wing03_A04_l"],  
+            "wing03_B01_l":["wing03_B02_l"], "wing03_B02_l":["wing03_B03_l"], "wing03_B03_l":["wing03_B04_l"],
+            "wing04_A01_l":["wing04_A02_l"], "wing04_A02_l":["wing04_A03_l"], "wing04_A03_l":["wing04_A04_l"], 
+            "wing04_B01_l":["wing04_B02_l"], "wing04_B02_l":["wing04_B03_l"], "wing04_B03_l":["wing04_B04_l"],
+            "wing05_A01_l":["wing05_A02_l"], "wing05_A02_l":["wing05_A03_l"], "wing05_A03_l":["wing05_A04_l"],  
+            "wing05_B01_l":["wing05_B02_l"], "wing05_B02_l":["wing05_B03_l"], "wing05_B03_l":["wing05_B04_l"], 
+            "wing05_C01_l":["wing05_C02_l"], "wing05_C02_l":["wing05_C03_l"], "wing05_C03_l":["wing05_C04_l"],
+            "wing01_r":["wing02_r", "wing01_A01_r"], 
+            "wing02_r":["wing03_r", "wing02_A01_r", "wing02_B01_r"],
+            "wing03_r":["wing04_r", "wing03_A01_r", "wing03_B01_r"],
+            "wing04_r":["wing05_r", "wing04_A01_r", "wing04_B01_r"],
+            "wing05_r":["wing05_A01_r", "wing05_B01_r", "wing05_C01_r"],
+            "wing01_A01_r":["wing01_A02_r"],
+            "wing02_A01_r":["wing02_A02_r"], "wing02_A02_r":["wing02_A03_r"], "wing02_A03_r":["wing02_A04_r"],
+            "wing02_B01_r":["wing02_B02_r"], "wing02_B02_r":["wing02_B03_r"], "wing02_B03_r":["wing02_B04_r"],
+            "wing03_A01_r":["wing03_A02_r"], "wing03_A02_r":["wing03_A03_r"], "wing03_A03_r":["wing03_A04_r"],  
+            "wing03_B01_r":["wing03_B02_r"], "wing03_B02_r":["wing03_B03_r"], "wing03_B03_r":["wing03_B04_r"],
+            "wing04_A01_r":["wing04_A02_r"], "wing04_A02_r":["wing04_A03_r"], "wing04_A03_r":["wing04_A04_r"], 
+            "wing04_B01_r":["wing04_B02_r"], "wing04_B02_r":["wing04_B03_r"], "wing04_B03_r":["wing04_B04_r"],
+            "wing05_A01_r":["wing05_A02_r"], "wing05_A02_r":["wing05_A03_r"], "wing05_A03_r":["wing05_A04_r"],  
+            "wing05_B01_r":["wing05_B02_r"], "wing05_B02_r":["wing05_B03_r"], "wing05_B03_r":["wing05_B04_r"], 
+            "wing05_C01_r":["wing05_C02_r"], "wing05_C02_r":["wing05_C03_r"], "wing05_C03_r":["wing05_C04_r"],
+            "Ezio_L_Dagger_D01":["Ezio_L_Dagger_D02"], "Ezio_L_Dagger_D02":["Ezio_L_Dagger_D03"]
+        },
+    "Sunbird":
+        [
+        "wing01_l", "wing02_l", "wing03_l", "wing04_l", "wing05_l", 
+        "wing01_A01_l", "wing01_A02_l",
+        "wing02_A01_l", "wing02_A02_l", "wing02_A03_l", "wing02_A04_l", 
+        "wing02_B01_l", "wing02_B02_l", "wing02_B03_l", "wing02_B04_l",
+        "wing03_A01_l", "wing03_A02_l", "wing03_A03_l", "wing03_A04_l", 
+        "wing03_B01_l", "wing03_B02_l", "wing03_B03_l", "wing03_B04_l",
+        "wing04_A01_l", "wing04_A02_l", "wing04_A03_l", "wing04_A04_l", 
+        "wing04_B01_l", "wing04_B02_l", "wing04_B03_l", "wing04_B04_l",
+        "wing05_A01_l", "wing05_A02_l", "wing05_A03_l", "wing05_A04_l", 
+        "wing05_B01_l", "wing05_B02_l", "wing05_B03_l", "wing05_B04_l", 
+        "wing05_C01_l", "wing05_C02_l", "wing05_C03_l", "wing05_C04_l",
+        "wing01_r", "wing02_r", "wing03_r", "wing04_r", "wing05_r", 
+        "wing01_A01_r", "wing01_A02_r",
+        "wing02_A01_r", "wing02_A02_r", "wing02_A03_r", "wing02_A04_r", 
+        "wing02_B01_r", "wing02_B02_r", "wing02_B03_r", "wing02_B04_r",
+        "wing03_A01_r", "wing03_A02_r", "wing03_A03_r", "wing03_A04_r", 
+        "wing03_B01_r", "wing03_B02_r", "wing03_B03_r", "wing03_B04_r",
+        "wing04_A01_r", "wing04_A02_r", "wing04_A03_r", "wing04_A04_r", 
+        "wing04_B01_r", "wing04_B02_r", "wing04_B03_r", "wing04_B04_r",
+        "wing05_A01_r", "wing05_A02_r", "wing05_A03_r", "wing05_A04_r", 
+        "wing05_B01_r", "wing05_B02_r", "wing05_B03_r", "wing05_B04_r", 
+        "wing05_C01_r", "wing05_C02_r", "wing05_C03_r", "wing05_C04_r"
+        ],
+    "Ezio":
+    [
+        "Ezio_L_Dagger_D01", "Ezio_L_Dagger_D02", "Ezio_L_Dagger_D03" 
+    ]
+
+
+    
+}

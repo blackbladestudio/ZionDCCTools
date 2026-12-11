@@ -1,0 +1,288 @@
+{
+    "character_dict" :
+    {
+        "Hero":{"基础女":"FemaleBase", "基础男":"MaleBase"
+                },
+        "Monster":{
+            "鼎兽":"DingShou",
+            "村民": "ShangVillager",
+            "纣王士兵": "ShangSoldier"
+           }
+    },
+    "codeRun_dict":
+    {
+        "Hero":["FemaleBase", "MaleBase"],
+	    "Monster":["DingShou","ShangVillager","ShangSoldier"],
+        "Elden":
+        {
+            "ShangSoldier":["ShangSoldier01", "ShangSoldier02", "ShangSoldier03"], 
+            "ThunderDemon":["ThunderDemon"], 
+            "ShangOfficer":["ShangOfficerSword", "ShangOfficerDagger"], 
+            "Sacrifice":["SacrificeFemale", "SacrificeFemale02", "SacrificeMale"]
+        }        
+    },
+    "rigFile_path": {
+    "DingShou":"Z:/Artist/Animation/Rig/Monster/DingShou/SK_DingShou_Blockmesh.ma",
+    "FemaleBase": "Z:/Artist/Animation/Rig/Character/SK_Female/SK_Female.ma",
+    "MaleBase": "Z:/Artist/Animation/Rig/Character/SK_Male/SK_Male.ma",
+    "ShangVillager": "Z:/Artist/Animation/Rig/NPC/ShangVillager/SK_ShangVillager.ma",
+    "ShangSoldier": "Z:/Artist/Animation/Rig/Monster/ShangSoldier/SK_ShangSoldier.ma"
+    },
+
+    "Hero" : {
+        "Main":{
+            "root":"root_ctrl", "pelvis":"RootX_M", "spine_01":"FKSpine1_M", "spine_02":"FKSpine2_M", "spine_03":"FKChest_M", 
+            "neck_01":"FKNeck_M", "neck_02":"FKNeckPart1_M", "head":"FKHead_M",
+            "thigh_l":"FKHip_L",  "calf_l":"FKKnee_L", "foot_l":"FKAnkle_L",  "ball_l":"FKToes_L",
+            "thigh_r":"FKHip_R",  "calf_r":"FKKnee_R", "foot_r":"FKAnkle_R",  "ball_r":"FKToes_R",
+            "clavicle_l":"FKScapula_L", "upperarm_l":"FKShoulder_L",  "lowerarm_l":"FKElbow_L", "hand_l":"FKWrist_L", 
+            "thumb_01_l":"FKThumbFinger1_L", "thumb_02_l":"FKThumbFinger2_L", "thumb_03_l":"FKThumbFinger3_L", 
+            "index_01_l":"FKIndexFinger1_L", "index_02_l":"FKIndexFinger2_L", "index_03_l":"FKIndexFinger3_L", 
+            "middle_01_l":"FKMiddleFinger1_L", "middle_02_l":"FKMiddleFinger2_L", "middle_03_l":"FKMiddleFinger3_L", 
+            "ring_01_l":"FKRingFinger1_L", "ring_02_l":"FKRingFinger2_L", "ring_03_l":"FKRingFinger3_L", 
+            "pinky_01_l":"FKPinkyFinger1_L", "pinky_02_l":"FKPinkyFinger2_L", "pinky_03_l":"FKPinkyFinger3_L",
+            "clavicle_r":"FKScapula_R", "upperarm_r":"FKShoulder_R",  "lowerarm_r":"FKElbow_R", "hand_r":"FKWrist_R",   
+            "thumb_01_r":"FKThumbFinger1_R", "thumb_02_r":"FKThumbFinger2_R", "thumb_03_r":"FKThumbFinger3_R", 
+            "index_01_r":"FKIndexFinger1_R", "index_02_r":"FKIndexFinger2_R", "index_03_r":"FKIndexFinger3_R", 
+            "middle_01_r":"FKMiddleFinger1_R", "middle_02_r":"FKMiddleFinger2_R", "middle_03_r":"FKMiddleFinger3_R", 
+            "ring_01_r":"FKRingFinger1_R", "ring_02_r":"FKRingFinger2_R", "ring_03_r":"FKRingFinger3_R", 
+            "pinky_01_r":"FKPinkyFinger1_R", "pinky_02_r":"FKPinkyFinger2_R", "pinky_03_r":"FKPinkyFinger3_R",
+            "weapon_l":"FKweapon_l", "weapon_r":"FKweapon_r", "spine_03_weapon":"FKspine_03_weapon", "fkcup_l":"FKCup_L", "fkcup_r":"FKCup_R"
+        },
+        "AssistedBone":[
+            "ik_foot_root", "ik_foot_l", "ik_foot_r", "ik_hand_root", "ik_hand_gun", "ik_hand_l", "ik_hand_r", 
+            "upperarm_bck_l", "upperarm_in_l", "upperarm_fwd_l", "upperarm_out_l", "lowerarm_in_l", "lowerarm_out_l", "lowerarm_fwd_l", "lowerarm_bck_l", "wrist_inner_l", "wrist_outer_l", 
+            "thigh_bck_l", "thigh_fwd_l", "thigh_out_l", "thigh_bck_lwr_l", "thigh_in_l", "thigh_fwd_lwr_l", "calf_kneeBack_l", "calf_knee_l", "ankle_bck_l", "ankle_fwd_l", 
+            "upperarm_bck_r", "upperarm_in_r", "upperarm_fwd_r", "upperarm_out_r", "lowerarm_in_r", "lowerarm_out_r", "lowerarm_fwd_r", "lowerarm_bck_r", "wrist_inner_r", "wrist_outer_r", 
+            "thigh_bck_r", "thigh_fwd_r", "thigh_out_r", "thigh_bck_lwr_r", "thigh_in_r", "thigh_fwd_lwr_r", "calf_kneeBack_r", "calf_knee_r", "ankle_bck_r", "ankle_fwd_r",
+            "upperarm_twist_01_l", "upperarm_twist_01_r", "lowerarm_twist_01_l", "lowerarm_twist_01_r", "thigh_twist_01_l", "thigh_twist_01_r", "calf_twist_01_l", "calf_twist_01_r"
+        ],
+        "facialBone":[
+            "FACIAL_C_FacialRoot", "FACIAL_L_ForeheadMid", "FACIAL_C_Skull", "FACIAL_C_LowerLipRotation", "FACIAL_C_MouthLower", "FACIAL_R_LipLower", "FACIAL_L_LipLowerOuter", 
+            "FACIAL_R_LipLowerOuter", "FACIAL_L_LipLower", "FACIAL_C_LipLower", "FACIAL_C_TeethLower", "FACIAL_C_Tongue1", "FACIAL_C_Tongue2", "FACIAL_C_Tongue3", "FACIAL_C_Tongue4", 
+            "FACIAL_L_EyesackUpper", "FACIAL_C_Jaw", "FACIAL_R_ChinSide", "FACIAL_L_Jawline", "FACIAL_C_Jawline", "FACIAL_R_Jawline", "FACIAL_L_ChinSide", "FACIAL_C_Chin", "FACIAL_L_CheekOuter", 
+            "FACIAL_R_ForeheadIn", "FACIAL_R_EyelidUpperA", "FACIAL_L_EyelidLowerA", "FACIAL_C_MouthUpper", "FACIAL_L_LipUpper", "FACIAL_C_LipUpper", "FACIAL_L_LipCorner", "FACIAL_R_LipUpperOuter", 
+            "FACIAL_R_LipUpper", "FACIAL_L_LipUpperOuter", "FACIAL_R_LipCorner", "FACIAL_C_Forehead", "FACIAL_R_ForeheadOut", "FACIAL_L_EyeCornerOuter", "FACIAL_L_EyelidLowerB", "FACIAL_R_NasolabialBulge", 
+            "FACIAL_L_EyelidUpperA", "FACIAL_L_NasolabialBulge", "FACIAL_R_Masseter", "FACIAL_C_Nose", "FACIAL_R_Nostril", "FACIAL_C_NoseTip", "FACIAL_C_NoseLower", "FACIAL_L_Nostril", "FACIAL_L_Temple", 
+            "FACIAL_L_CheekLower", "FACIAL_R_Ear", "FACIAL_L_EyeCornerInner", "FACIAL_R_Eye", "FACIAL_R_EyeParallel", "FACIAL_C_TeethUpper", "FACIAL_L_ForeheadOut", "FACIAL_R_EyesackUpper",
+            "FACIAL_L_EyelidUpperFurrow", "FACIAL_R_EyelidUpperFurrow", "FACIAL_R_CheekOuter", "FACIAL_R_CheekInner", "FACIAL_R_EyeCornerOuter", "FACIAL_R_EyesackLower", "FACIAL_L_Eye", "FACIAL_L_EyeParallel", 
+            "FACIAL_C_NoseBridge", "FACIAL_R_CheekLower", "FACIAL_L_NasolabialFurrow", "FACIAL_L_EyesackLower", "FACIAL_L_Masseter", "FACIAL_L_ForeheadIn", "FACIAL_R_ForeheadMid", "FACIAL_R_EyeCornerInner", 
+            "FACIAL_R_UnderChin", "FACIAL_L_Ear", "FACIAL_C_UnderChin", "FACIAL_R_NasolabialFurrow", "FACIAL_L_EyelidUpperB", "FACIAL_R_EyelidLowerB", "FACIAL_L_CheekInner", "FACIAL_R_EyelidLowerA", 
+            "FACIAL_R_EyelidUpperB", "FACIAL_R_Temple", "FACIAL_L_UnderChin"],
+        "AccessoryBone":{
+            "Yao":[
+                "Physics_clothes_A00", "Physics_clothes_B00", "Physics_clothes_C00", "Physics_clothes_D00", "Physics_clothes_E00", "Physics_clothes_F00", "Physics_clothes_G00", "Physics_clothes_H00", 
+                "Physics_pelvis_A00", "Physics_pelvis_B00", "Physics_pelvis_C00", "Physics_pelvis_D00", "Physics_pelvis_E00", "Physics_pelvis_F00", "Physics_pelvis_H00", 
+                "physics_clavicle_r_A00", "physics_clavicle_r_B00", "physics_clavicle_r_C00", "physics_clavicle_r_D00", "physics_clavicle_r_E00", "physics_clavicle_r_F00", 
+                "physics_clavicle_l_A00", "physics_clavicle_l_B00", "physics_clavicle_l_C00", "physics_clavicle_l_D00", "Physics_upperarm_E00", "Physics_upperarm_A00"],
+            "Houyi":["HouYi_L_Armour_A01"]
+        },
+        "ikfk":{
+            "Shoulder":"upperarm", "Elbow":"lowerarm", "Wrist":"hand",
+            "Hip":"thigh", "Knee":"calf", "Ankle":"foot", "Toes":"ball"
+        }
+    },
+    "ThunderDemon": {
+        "Main":{
+            "root":"root_ctrl", "pelvis":"RootX_M", "spine_01":"FKSpine1_M", "spine_02":"FKSpine2_M", "spine_03":"FKChest_M", "neck_01":"FKNeck_M", "head":"FKHead_M",
+            "thigh_l":"FKHip_L", "calf_l":"FKKnee_L", "foot_l":"FKAnkle_L", "ball_l":"FKToes_L",
+            "thigh_r":"FKHip_R", "calf_r":"FKKnee_R", "foot_r":"FKAnkle_R", "ball_r":"FKToes_R",
+            "clavicle_l":"FKScapula_L", "upperarm_l":"FKShoulder_L", "lowerarm_l":"FKElbow_L", "hand_l":"FKWrist_L",
+            "thumb_01_l":"FKThumbFinger1_L", "thumb_02_l":"FKThumbFinger2_L", "thumb_03_l":"FKThumbFinger3_L",
+            "index_01_l":"FKIndexFinger1_L", "index_02_l":"FKIndexFinger2_L", "index_03_l":"FKIndexFinger3_L",
+            "middle_01_l":"FKMiddleFinger1_L", "middle_02_l":"FKMiddleFinger2_L", "middle_03_l":"FKMiddleFinger3_L",
+            "ring_01_l":"FKRingFinger1_L", "ring_02_l":"FKRingFinger2_L", "ring_03_l":"FKRingFinger3_L",
+            "pinky_01_l":"FKPinkyFinger1_L", "pinky_02_l":"FKPinkyFinger2_L", "pinky_03_l":"FKPinkyFinger3_L",
+            "clavicle_r":"FKScapula_R", "upperarm_r":"FKShoulder_R", "lowerarm_r":"FKElbow_R", "hand_r":"FKWrist_R",
+            "thumb_01_r":"FKThumbFinger1_R", "thumb_02_r":"FKThumbFinger2_R", "thumb_03_r":"FKThumbFinger3_R",
+            "index_01_r":"FKIndexFinger1_R", "index_02_r":"FKIndexFinger2_R", "index_03_r":"FKIndexFinger3_R",
+            "middle_01_r":"FKMiddleFinger1_R", "middle_02_r":"FKMiddleFinger2_R", "middle_03_r":"FKMiddleFinger3_R",
+            "ring_01_r":"FKRingFinger1_R", "ring_02_r":"FKRingFinger2_R", "ring_03_r":"FKRingFinger3_R",
+            "pinky_01_r":"FKPinkyFinger1_R", "pinky_02_r":"FKPinkyFinger2_R", "pinky_03_r":"FKPinkyFinger3_R",
+            "WP_L":"WP_L","WP_R":"WP_R"
+        },
+        "AssistedBone":[
+            "ik_foot_root", "ik_foot_l", "ik_foot_r", "ik_hand_root", "ik_hand_gun", "ik_hand_l", "ik_hand_r",
+            "upperarm_twist_01_l", "upperarm_twist_01_r", "lowerarm_twist_01_l", "lowerarm_twist_01_r", "thigh_twist_01_l", "thigh_twist_01_r", "calf_twist_01_l", "calf_twist_01_r",
+            "elbow_SkinDrive_L", "elbow_SkinDrive_R", "Leg_SkinDrive_L", "Leg_SkinDrive_R", "Leg_SkinDrive_ce_L", "Leg_SkinDrive_ce_R", "knee_SkinDrive_L", "knee_SkinDrive_R"
+        ],
+        "AccessoryBone":{},
+        "ikfk":{
+            "Shoulder":"upperarm", "Elbow":"lowerarm", "Wrist":"hand",
+            "Hip":"thigh", "Knee":"calf", "Ankle":"foot", "Toes":"ball"
+        }
+    },
+    "Monster":{
+        "Main":{
+            "root":"root_ctrl", "Master":"Master2", "Pelvis":"RootX_M", "Spine":"FKSpine1_M", "Spine1":"FKSpine2_M", "Spine2":"FKChest_M",
+            "Neck":"FKNeck_M", "Neck1":"FKNeck1_M", "Neck2":"FKNeck2_M", "Neck3":"FKNeck3_M", "Neck4":"FKNeck4_M", "Head":"FKHead_M",
+            "Tail00":"FKTail0_M", "Tail01":"FKTail01_M", "Tail02":"FKTail02_M", "Tail03":"FKTail03_M", "Tail04":"FKTail04_M", "Tail05":"FKTail05_M",
+            "Tail06":"FKTail06_M", "Tail07":"FKTail07_M", "Tail08":"FKTail08_M", "Tail09":"FKTail09_M", "Tail010":"FKTail010_M",
+            "L_Clavicle":"FKScapula_L", "L_UpperArm":"FKShoulder_L", "L_Forearm":"FKElbow_L", "L_Hand":"FKWrist_L",
+            "L_Finger0":"FKThumbFinger1_L", "L_Finger01":"FKThumbFinger2_L", "L_Finger02":"FKThumbFinger3_L", "L_Finger03":"FKThumbFinger4_L",
+            "L_Finger1":"FKIndexFinger1_L", "L_Finger11":"FKIndexFinger2_L", "L_Finger12":"FKIndexFinger3_L", "L_Finger13":"FKIndexFinger4_L",
+            "L_Finger2":"FKMiddleFinger1_L", "L_Finger21":"FKMiddleFinger2_L", "L_Finger22":"FKMiddleFinger3_L", "L_Finger23":"FKMiddleFinger4_L",
+            "L_Finger3":"FKRingFinger1_L", "L_Finger31":"FKRingFinger2_L", "L_Finger32":"FKRingFinger3_L", "L_Finger33":"FKRingFinger4_L",
+            "L_Finger4":"FKPinkyFinger1_L", "L_Finger41":"FKPinkyFinger2_L", "L_Finger42":"FKPinkyFinger3_L", "L_Finger43":"FKPinkyFinger4_L",
+            "L_Thigh":"FKHip_L", "L_Calf":"FKKnee_L", "L_Foot":"FKAnkle_L", "L_Toe0":"FKToes_L",
+            "L_Toe_A":"FKFinger11_L", "L_Toe_A02":"FKFinger12_L", "L_Toe_B":"FKFinger21_L", "L_Toe_B02":"FKFinger22_L", "L_Toe_C":"FKFinger31_L", "L_Toe_C02":"FKFinger32_L",
+            "R_Thigh":"FKHip_R", "R_Calf":"FKKnee_R", "R_Foot":"FKAnkle_R", "R_Toe0":"FKToes_R",
+            "R_Toe_A":"FKFinger11_R", "R_Toe_A02":"FKFinger12_R", "R_Toe_B":"FKFinger21_R", "R_Toe_B02":"FKFinger22_R", "R_Toe_C":"FKFinger31_R", "R_Toe_C02":"FKFinger32_R",
+            "R_Clavicle":"FKScapula_R", "R_UpperArm":"FKShoulder_R", "R_Forearm":"FKElbow_R", "R_Hand":"FKWrist_R",
+            "R_Finger0":"FKThumbFinger1_R", "R_Finger01":"FKThumbFinger2_R", "R_Finger02":"FKThumbFinger3_R", "R_Finger03":"FKThumbFinger4_R",
+            "R_Finger1":"FKIndexFinger1_R", "R_Finger11":"FKIndexFinger2_R", "R_Finger12":"FKIndexFinger3_R", "R_Finger13":"FKIndexFinger4_R",
+            "R_Finger2":"FKMiddleFinger1_R", "R_Finger21":"FKMiddleFinger2_R", "R_Finger22":"FKMiddleFinger3_R", "R_Finger23":"FKMiddleFinger4_R",
+            "R_Finger3":"FKRingFinger1_R", "R_Finger31":"FKRingFinger2_R", "R_Finger32":"FKRingFinger3_R", "R_Finger33":"FKRingFinger4_R",
+            "R_Finger4":"FKPinkyFinger1_R", "R_Finger41":"FKPinkyFinger2_R", "R_Finger42":"FKPinkyFinger3_R", "R_Finger43":"FKPinkyFinger4_R",
+            "l_breathe_up01":"l_breathe_up01_ctrl", "l_breathe_up02":"l_breathe_up02_ctrl", "l_breathe_dn01":"l_breathe_dn01_ctrl", "l_breathe_dn02":"l_breathe_dn02_ctrl",
+            "r_breathe_up01":"r_breathe_up01_ctrl", "r_breathe_up02":"r_breathe_up02_ctrl", "r_breathe_dn01":"r_breathe_dn01_ctrl", "r_breathe_dn02":"r_breathe_dn02_ctrl"
+        },
+        "AssistedBone":[
+            "ik_foot_root", "ik_foot_l", "ik_foot_r", "ik_hand_root", "ik_hand_gun", "ik_hand_l", "ik_hand_r",
+            "LCalfTwist", "LCalfTwist1", "LThighTwist", "LThighTwist1", "RCalfTwist", "RCalfTwist1", "RThighTwist", "RThighTwist1",
+            "L_ForeTwist", "L_ForeTwist1", "LUpArmTwist", "LUpArmTwist1", "R_ForeTwist", "R_ForeTwist1", "RUpArmTwist", "RUpArmTwist1",
+            "upperarm_bck_l", "upperarm_in_l", "upperarm_fwd_l", "upperarm_out_l", "lowerarm_bck_l", "lowerarm_fwd_l","wrist_inner_l", "wrist_outer_l",
+            "upperarm_fwd_r", "upperarm_out_r", "upperarm_bck_r", "upperarm_in_r", "lowerarm_bck_r", "lowerarm_fwd_r",  "wrist_inner_r", "wrist_outer_r",
+            "thigh_bck_l", "thigh_in_l", "thigh_fwd_l", "thigh_out_l", "calf_kneeBack_l", "calf_knee_l", "ankle_bck_l", "ankle_fwd_l",
+            "thigh_bck_r", "thigh_in_r", "thigh_fwd_r", "thigh_out_r", "calf_kneeBack_r", "calf_knee_r", "ankle_bck_r", "ankle_fwd_r"
+        ],
+        "AccessoryBone":{},
+        "ikfk":{
+            "Shoulder":"UpperArm", "Elbow":"Forearm", "Wrist":"Hand",
+            "Hip":"Thigh", "Knee":"Calf", "Ankle":"Foot", "Toes":"Toe0"
+        }
+    },
+    "ShangSoldier":{
+        "Main":{
+            "root":"root_ctrl","Master":"Master","Pelvis":"Pelvis","Root":"RootX_M","Spine":"FKSpine1_M",
+            "Spine1":"FKSpine2_M","Spine2":"FKChest_M", "Neck":"FKNeck_M","Head":"FKHead_M",
+            "L_Thigh":"FKHip_L","L_Calf":"FKKnee_L","L_Foot":"FKAnkle_L","L_Toe0":"FKToes_L",
+            "R_Thigh":"FKHip_R","R_Calf":"FKKnee_R","R_Foot":"FKAnkle_R","R_Toe0":"FKToes_R",
+            "L_Clavicle":"FKScapula_L","L_UpperArm":"FKShoulder_L","L_Forearm":"FKElbow_L","L_Hand":"FKWrist_L",
+            "L_Finger0":"FKThumbFinger1_L","L_Finger01":"FKThumbFinger2_L","L_Finger02":"FKThumbFinger3_L",
+            "L_Finger1":"FKIndexFinger1_L","L_Finger11":"FKIndexFinger2_L","L_Finger12":"FKIndexFinger3_L",
+            "L_Finger2":"FKMiddleFinger1_L","L_Finger21":"FKMiddleFinger2_L","L_Finger22":"FKMiddleFinger3_L",
+            "L_Finger3":"FKRingFinger1_L","L_Finger31":"FKRingFinger2_L","L_Finger32":"FKRingFinger3_L",
+            "L_Finger4":"FKPinkyFinger1_L","L_Finger41":"FKPinkyFinger2_L","L_Finger42":"FKPinkyFinger3_L",
+            "R_Clavicle":"FKScapula_R","R_UpperArm":"FKShoulder_R","R_Forearm":"FKElbow_R","R_Hand":"FKWrist_R",
+            "R_Finger0":"FKThumbFinger1_R","R_Finger01":"FKThumbFinger2_R","R_Finger02":"FKThumbFinger3_R",
+            "R_Finger1":"FKIndexFinger1_R","R_Finger11":"FKIndexFinger2_R","R_Finger12":"FKIndexFinger3_R",
+            "R_Finger2":"FKMiddleFinger1_R","R_Finger21":"FKMiddleFinger2_R","R_Finger22":"FKMiddleFinger3_R",
+            "R_Finger3":"FKRingFinger1_R","R_Finger31":"FKRingFinger2_R","R_Finger32":"FKRingFinger3_R",
+            "R_Finger4":"FKPinkyFinger1_R","R_Finger41":"FKPinkyFinger2_R","R_Finger42":"FKPinkyFinger3_R",
+            "L_Halbert":"L_Halbert","L_Hammer":"L_Hammer","L_Shield":"L_Shield","L_Weapon01":"L_Weapon01",
+            "L_Weapon02":"L_Weapon02","L_Bow_Body":"L_Bow_Body","L_Hand_Dummy":"L_Hand_Dummy","R_Lance":"R_Lance",
+            "R_Spear":"R_Spear","R_Sword":"R_Sword","R_Weapon01":"R_Weapon01","R_Weapon02":"R_Weapon02",
+            "R_Weapon03":"R_Weapon03","R_Hand_Dummy":"R_Hand_Dummy","R_Arrow":"R_Arrow",
+            "weapon_l":"weapon_l","weapon_r":"weapon_r","spine_03_weapon":"spine_03_weapon",
+            "arrowCase01_jnt":"arrowCase01_ctrl","arrowCase02_jnt":"arrowCase02_ctrl","arrowCase03_jnt":"arrowCase03_ctrl",
+            "arrowCase04_jnt":"arrowCase04_ctrl","arrowCase05_jnt":"arrowCase05_ctrl","arrowCase06_jnt":"arrowCase06_ctrl",
+            "arrowCase07_jnt":"arrowCase07_ctrl"
+        },
+        "AssistedBone":[
+            "ik_foot_root", "ik_foot_l", "ik_foot_r", "ik_hand_root", "ik_hand_gun", "ik_hand_l", "ik_hand_r",
+            "L_UpArmTwist", "L_UpArmTwist1","L_ForeArmTwist", "L_ForeArmTwist1",
+            "R_UpArmTwist", "R_UpArmTwist1","R_ForeArmTwist", "R_ForeArmTwist1",
+            "L_ThighTwist", "L_ThighTwist1","L_CalfTwist", "L_CalfTwist1", "L_FootTwist",
+            "R_ThighTwist", "R_ThighTwist1","R_CalfTwist", "R_CalfTwist1", "R_FootTwist",
+            "upperarm_out_l","lowerarm_bck_l", "lowerarm_fwd_l", "wrist_inner_l", "wrist_outer_l",
+            "upperarm_out_r","lowerarm_bck_r", "lowerarm_fwd_r", "wrist_inner_r", "wrist_outer_r",
+            "thigh_bck_l", "thigh_fwd_l", "thigh_out_l","calf_kneeBack_l", "calf_knee_l", "ankle_bck_l", "ankle_fwd_l",
+            "thigh_bck_r", "thigh_fwd_r", "thigh_out_r","calf_kneeBack_r", "calf_knee_r", "ankle_bck_r", "ankle_fwd_r"
+        ],
+        "AccessoryBone":{},
+        "ikfk":{
+            "Shoulder":"UpperArm", "Elbow":"Forearm", "Wrist":"Hand",
+            "Hip":"Thigh", "Knee":"Calf", "Ankle":"Foot", "Toes":"Toe0"
+        }
+    },
+    "ShangOfficer":{
+        "Main":{
+            "root":"root_ctrl","Master":"Master","Pelvis":"Pelvis","Root":"RootX_M","Spine":"FKSpine1_M",
+            "Spine1":"FKSpine2_M","Spine2":"FKChest_M","Neck":"FKNeck_M","Head":"FKHead_M",
+            "L_Thigh":"FKHip_L","L_Calf":"FKKnee_L","L_Foot":"FKAnkle_L","L_Toe0":"FKToes_L",
+            "R_Thigh":"FKHip_R","R_Calf":"FKKnee_R","R_Foot":"FKAnkle_R","R_Toe0":"FKToes_R",
+            "L_Clavicle":"FKScapula_L","L_UpperArm":"FKShoulder_L","L_Forearm":"FKElbow_L","L_Hand":"FKWrist_L",
+            "L_Finger0":"FKThumbFinger1_L","L_Finger01":"FKThumbFinger2_L","L_Finger02":"FKThumbFinger3_L",
+            "L_Finger1":"FKIndexFinger1_L","L_Finger11":"FKIndexFinger2_L","L_Finger12":"FKIndexFinger3_L",
+            "L_Finger2":"FKMiddleFinger1_L","L_Finger21":"FKMiddleFinger2_L","L_Finger22":"FKMiddleFinger3_L",
+            "L_Finger3":"FKRingFinger1_L","L_Finger31":"FKRingFinger2_L","L_Finger32":"FKRingFinger3_L",
+            "L_Finger4":"FKPinkyFinger1_L","L_Finger41":"FKPinkyFinger2_L","L_Finger42":"FKPinkyFinger3_L",
+            "R_Clavicle":"FKScapula_R","R_UpperArm":"FKShoulder_R","R_Forearm":"FKElbow_R","R_Hand":"FKWrist_R",
+            "R_Finger0":"FKThumbFinger1_R","R_Finger01":"FKThumbFinger2_R","R_Finger02":"FKThumbFinger3_R",
+            "R_Finger1":"FKIndexFinger1_R","R_Finger11":"FKIndexFinger2_R","R_Finger12":"FKIndexFinger3_R",
+            "R_Finger2":"FKMiddleFinger1_R","R_Finger21":"FKMiddleFinger2_R","R_Finger22":"FKMiddleFinger3_R",
+            "R_Finger3":"FKRingFinger1_R","R_Finger31":"FKRingFinger2_R","R_Finger32":"FKRingFinger3_R",
+            "R_Finger4":"FKPinkyFinger1_R","R_Finger41":"FKPinkyFinger2_R","R_Finger42":"FKPinkyFinger3_R",
+            "L_Dagger":"L_Dagger","R_Dagger":"R_Dagger","Sword":"Sword","Throw_Dagger":"Throw_Dagger"
+                 },
+        "AssistedBone":[
+            "ik_foot_root", "ik_foot_l", "ik_foot_r", "ik_hand_root", "ik_hand_gun", "ik_hand_l", "ik_hand_r",
+            "L_ThighTwist", "L_ThighTwist1", "L_CalfTwist", "L_CalfTwist1", "L_FootTwist",
+            "R_ThighTwist", "R_ThighTwist1", "R_CalfTwist", "R_CalfTwist1", "R_FootTwist",
+            "L_UpArmTwist", "L_UpArmTwist1", "L_ForeArmTwist", "L_ForeArmTwist1",
+            "R_UpArmTwist", "R_UpArmTwist1", "R_ForeArmTwist", "R_ForeArmTwist1",
+            "upperarm_out_l", "lowerarm_bck_l", "lowerarm_fwd_l", "wrist_inner_l", "wrist_outer_l",
+            "upperarm_out_r", "lowerarm_bck_r", "lowerarm_fwd_r", "wrist_inner_r", "wrist_outer_r",
+            "thigh_bck_l", "thigh_fwd_l", "thigh_out_l", "calf_kneeBack_l", "calf_knee_l", "ankle_bck_l", "ankle_fwd_l",
+            "thigh_bck_r", "thigh_fwd_r", "thigh_out_r", "calf_kneeBack_r", "calf_knee_r", "ankle_bck_r", "ankle_fwd_r"],
+        "AccessoryBone":{
+            "ShangOfficerDagger":[
+                "physics_Ribbon_H00", "physics_Ribbon_K00", "physics_Ribbon_D00", "physics_Ribbon_E00", "physics_Ribbon_F00", "physics_CloakB_E00"]
+                        },
+        "ikfk":{
+            "Shoulder":"UpperArm", "Elbow":"Forearm", "Wrist":"Hand",
+            "Hip":"Thigh", "Knee":"Calf", "Ankle":"Foot", "Toes":"Toe0" }
+
+    },
+    "Sacrifice":{
+        "Main":{
+            "root":"root_ctrl", "Pelvis":"RootX_M", "Spine":"FKSpine1_M",
+            "Spine1":"FKChest_M", "Neck":"FKNeck_M", "Head":"FKHead_M", "jaw":"jaw_ctrl",
+            "Tongue01":"FKtongue01_M", "Tongue02":"FKtongue02_M", "Tongue03":"FKtongue03_M", "Tongue04":"FKtongue04_M", "Tongue05":"FKtongue05_M",
+            "LFBXASC032Thigh":"FKHip_L", "LFBXASC032Calf":"FKKnee_L", "LFBXASC032Foot":"FKAnkle_L", "LFBXASC032Toe0":"FKToes_L",
+            "RFBXASC032Thigh":"FKHip_R", "RFBXASC032Calf":"FKKnee_R", "RFBXASC032Foot":"FKAnkle_R", "RFBXASC032Toe0":"FKToes_R",
+            "LFBXASC032Clavicle":"FKScapula1_L", "LFBXASC032UpperArm":"FKShoulder1_L", "LFBXASC032Forearm":"FKElbow1_L", "LFBXASC032Hand":"FKWrist1_L",
+            "LFBXASC032Finger0":"FKThumbFinger11_L", "LFBXASC032Finger01":"FKThumbFinger21_L", "LFBXASC032Finger02":"FKThumbFinger31_L",
+            "LFBXASC032Finger1":"FKIndexFinger11_L", "LFBXASC032Finger11":"FKIndexFinger21_L", "LFBXASC032Finger12":"FKIndexFinger31_L",
+            "LFBXASC032Finger2":"FKMiddleFinger11_L", "LFBXASC032Finger21":"FKMiddleFinger21_L", "LFBXASC032Finger22":"FKMiddleFinger31_L",
+            "LFBXASC032Finger3":"FKRingFinger11_L", "LFBXASC032Finger31":"FKRingFinger21_L", "LFBXASC032Finger32":"FKRingFinger31_L",
+            "LFBXASC032Finger4":"FKPinkyFinger11_L", "LFBXASC032Finger41":"FKPinkyFinger21_L", "LFBXASC032Finger42":"FKPinkyFinger31_L",
+            "RFBXASC032Clavicle":"FKScapula_R", "RFBXASC032UpperArm":"FKShoulder_R", "RFBXASC032Forearm":"FKElbow_R", "RFBXASC032Hand":"FKWrist_R",
+            "RFBXASC032Finger0":"FKThumbFinger1_R", "RFBXASC032Finger01":"FKThumbFinger2_R", "RFBXASC032Finger02":"FKThumbFinger3_R",
+            "RFBXASC032Finger1":"FKIndexFinger1_R", "RFBXASC032Finger11":"FKIndexFinger2_R", "RFBXASC032Finger12":"FKIndexFinger3_R",
+            "RFBXASC032Finger2":"FKMiddleFinger1_R", "RFBXASC032Finger21":"FKMiddleFinger2_R", "RFBXASC032Finger22":"FKMiddleFinger3_R",
+            "RFBXASC032Finger3":"FKRingFinger1_R", "RFBXASC032Finger31":"FKRingFinger2_R", "RFBXASC032Finger32":"FKRingFinger3_R",
+            "RFBXASC032Finger4":"FKPinkyFinger1_R", "RFBXASC032Finger41":"FKPinkyFinger2_R", "RFBXASC032Finger42":"FKPinkyFinger3_R"
+        },
+        "AssistedBone":[
+            "ik_foot_root", "ik_foot_l", "ik_foot_r", "ik_hand_root", "ik_hand_gun", "ik_hand_l", "ik_hand_r",
+            "LCalfTwist", "LThighTwist", "RCalfTwist", "RThighTwist", "LFBXASC032ForeTwist", "LUpArmTwist", "RFBXASC032ForeTwist", "RUpArmTwist",
+            "upperarm_bck_l", "upperarm_in_l", "upperarm_fwd_l", "upperarm_out_l", "lowerarm_bck_l", "lowerarm_fwd_l", "wrist_inner_l", "wrist_outer_l",
+            "upperarm_bck_r", "upperarm_in_r", "upperarm_fwd_r", "upperarm_out_r", "lowerarm_bck_r", "lowerarm_fwd_r", "wrist_inner_r", "wrist_outer_r",
+            "thigh_bck_l", "thigh_fwd_l", "thigh_out_l", "calf_kneeBack_l", "calf_knee_l", "ankle_bck_l", "ankle_fwd_l",
+            "thigh_bck_r", "thigh_fwd_r", "thigh_out_r", "calf_kneeBack_r", "calf_knee_r", "ankle_bck_r", "ankle_fwd_r",
+            "weapon_l", "weapon_r", "spine_03_weapon", "Master"
+        ],
+        "AccessoryBone":{},
+        "ikfk":{
+            "Shoulder":"UpperArm", "Elbow":"Forearm", "Wrist":"Hand",
+            "Hip":"Thigh", "Knee":"Calf", "Ankle":"Foot", "Toes":"Toe0"
+        }
+    },
+
+    "数据分类":
+    {
+        "character_dict":"角色分类，用于菜单显示中文以及提供给绑定文件的值",
+        "codeRun_dict":"代码执行分类，将执行同类函数的角色进行分类",
+        "rigFile_path":"提供给窗口角色的绑定文件地址显示，方便动画师快速定位文件位置",
+        "ik_joints":"定位IK骨骼",
+        "modify_joints":"所有角色的修型骨骼",
+        "twist_joints":"所有角色的辅助旋转骨骼",
+        "Hero":"英雄类角色的输出骨骼与控制器的匹配旋转数值",
+        "ThunderDemon":"雷鬼",
+        "GreatBeast":"饕餮",
+        "ShangSoldier":"商纣士兵",
+        "ShangOfficer":"青铜执法官"
+    }
+}
