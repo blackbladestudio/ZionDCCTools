@@ -13,6 +13,7 @@ BlackBladeHub 侧安装/更新 ZionDCCTools（Maya）脚本模板（适配 Priva
 param(
 	[string]$Token = $(if ($env:BLACKBLADE_GITHUB_TOKEN) { $env:BLACKBLADE_GITHUB_TOKEN } else { $env:GITHUB_TOKEN }),
 	[string]$InstallRoot = $(Join-Path $env:LOCALAPPDATA "BlackBlade\ZionDCCTools\Maya"),
+	[string]$LegacyInstallDir,
 	[switch]$SkipLegacyHH,
 	[switch]$ForceLegacyHH,
 	[switch]$DownloadOnly,
@@ -30,7 +31,12 @@ $apiUrl = "https://api.github.com/repos/$repo/releases/latest"
 $tempDir = Join-Path $env:LOCALAPPDATA "Temp\ZionDCCTools"
 $docsDir = [Environment]::GetFolderPath("MyDocuments")
 $userDataDir = Join-Path $docsDir "maya\ZionTools_UserData"
-$legacyInstallDir = Join-Path $userDataDir "LegacyHH"
+# 将 LegacyHH 默认放在 InstallRoot 同级目录，便于通过 -InstallRoot D:\BlackBlade\ZionDCCTools\Maya 整体避开 C 盘占用。
+$installParent = Split-Path ([IO.Path]::GetFullPath($InstallRoot)) -Parent
+if (-not $LegacyInstallDir) {
+	$LegacyInstallDir = Join-Path $installParent "LegacyHH"
+}
+$legacyInstallDir = [IO.Path]::GetFullPath($LegacyInstallDir)
 $legacyStampPath = Join-Path $legacyInstallDir ".zion_legacy_hh_release.json"
 
 function Write-Step([string]$message) {
@@ -236,6 +242,16 @@ function Swap-Directory([string]$stagingDir, [string]$targetDir) {
 }
 
 function Acquire-AssetPair($assetObj, $checksumObj, [string]$label, [int]$timeoutSec) {
+	if ($LocalReleaseDir -and -not $DownloadOnly) {
+		$hash = Verify-Sha256 $assetObj.localPath $checksumObj.localPath $assetObj.name
+		return @{
+			Name = $assetObj.name
+			Path = $assetObj.localPath
+			ChecksumPath = $checksumObj.localPath
+			Sha256 = $hash
+			IsTemp = $false
+		}
+	}
 	New-Item -ItemType Directory -Path $tempDir -Force | Out-Null
 	$assetPath = Join-Path $tempDir $assetObj.name
 	$checksumPath = Join-Path $tempDir $checksumObj.name
@@ -255,6 +271,7 @@ function Acquire-AssetPair($assetObj, $checksumObj, [string]$label, [int]$timeou
 		Path = $assetPath
 		ChecksumPath = $checksumPath
 		Sha256 = $hash
+		IsTemp = $true
 	}
 }
 
@@ -349,11 +366,39 @@ try {
 		throw "解压结果缺少 InstallZionTools.bat：$installBat"
 	}
 	Write-Step "register: updating Maya module file"
-	$proc = Start-Process -FilePath "cmd.exe" -ArgumentList "/c `"$installBat`" /nopause" -WindowStyle Hidden -Wait -PassThru
+	$psi = New-Object Diagnostics.ProcessStartInfo
+	$psi.FileName = "cmd.exe"
+	$psi.Arguments = "/d /c `"`"$installBat`" /nopause `"$legacyInstallDir`"`""
+	$psi.WorkingDirectory = $InstallRoot
+	$psi.RedirectStandardOutput = $true
+	$psi.RedirectStandardError = $true
+	$psi.UseShellExecute = $false
+	$psi.CreateNoWindow = $true
+	$proc = [Diagnostics.Process]::Start($psi)
+	$stdout = $proc.StandardOutput.ReadToEnd()
+	$stderr = $proc.StandardError.ReadToEnd()
+	$proc.WaitForExit()
+	if ($stdout) { Write-Host $stdout.TrimEnd() }
 	if ($proc.ExitCode -ne 0) {
-		throw "InstallZionTools.bat exited with code $($proc.ExitCode)"
+		throw "InstallZionTools.bat exited with code $($proc.ExitCode): $($stderr.Trim())"
 	}
 
+	$modFile = Join-Path $docsDir "maya\modules\ZionTools.mod"
+	if (-not (Test-Path -LiteralPath $modFile)) {
+		throw "注册脚本返回 0，但未生成 $modFile"
+	}
+	$expectedRoot = (Join-Path ([IO.Path]::GetFullPath($InstallRoot)) "ZionTools").Replace("\", "/")
+	$modText = Get-Content -LiteralPath $modFile -Raw -Encoding UTF8
+	if (-not $modText.Contains($expectedRoot)) {
+		throw "ZionTools.mod 未指向预期路径：$expectedRoot"
+	}
+
+	if ($coreDownloaded -and $coreDownloaded.IsTemp) {
+		Remove-Item -LiteralPath $coreDownloaded.Path, $coreDownloaded.ChecksumPath -Force -ErrorAction SilentlyContinue
+	}
+	if ($legacyDownloaded -and $legacyDownloaded.IsTemp) {
+		Remove-Item -LiteralPath $legacyDownloaded.Path, $legacyDownloaded.ChecksumPath -Force -ErrorAction SilentlyContinue
+	}
 	Write-Step "success: ZionDCCTools Maya $version installed"
 	exit 0
 } catch {

@@ -1,5 +1,6 @@
 @echo off
-rem 仅注销当前用户的 ZionTools.mod 注册文件，保留 Documents\maya\ZionTools_UserData 下的收藏、热键与 LegacyHH。
+rem Unregister ZionTools.mod for the current user; keeps ZionTools_UserData and LegacyHH untouched.
+rem Keep this file ASCII + CRLF because cmd.exe on CP936 mis-parses LF / UTF-8 lead bytes.
 setlocal
 
 for /f "usebackq delims=" %%D in (`powershell -NoProfile -Command "[Environment]::GetFolderPath('MyDocuments')"`) do set "DOCS=%%D"
@@ -14,3 +15,4 @@ if exist "%MOD_FILE%" (
 echo User data kept at: %DOCS%\maya\ZionTools_UserData
 echo Restart Maya to finish unloading "ZionTools".
 if /i not "%~1"=="/nopause" pause
+exit /b 0

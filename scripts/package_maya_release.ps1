@@ -97,6 +97,17 @@ def should_skip_legacy(rel_posix):
 	return False
 
 
+def write_zip_file(zf, src_path, arc_name):
+	# Windows cmd.exe 在中文代码页下遇到 LF 换行批处理会偏移错乱，打包时强制转为 CRLF。
+	if arc_name.lower().endswith((".bat", ".cmd")):
+		raw = Path(src_path).read_bytes().replace(b"\r\n", b"\n").replace(b"\n", b"\r\n")
+		info = zipfile.ZipInfo(arc_name, date_time=FIXED_ZIP_TIME)
+		info.compress_type = zipfile.ZIP_DEFLATED
+		zf.writestr(info, raw)
+		return
+	zf.write(src_path, arc_name)
+
+
 def build_core_zip(repo_root, version, out_dir):
 	maya_dir = repo_root / "Maya"
 	zip_name = f"ZionDCCTools-Maya-{version}-win64.zip"
@@ -113,7 +124,7 @@ def build_core_zip(repo_root, version, out_dir):
 		for src, arc in root_files:
 			if not src.is_file():
 				raise FileNotFoundError(f"缺少必需发布文件：{src}")
-			zf.write(src, arc)
+			write_zip_file(zf, src, arc)
 			file_count += 1
 		zion_root = maya_dir / "ZionTools"
 		for cur, dirs, files in os.walk(zion_root):
