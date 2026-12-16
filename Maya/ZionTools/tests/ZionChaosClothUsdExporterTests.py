@@ -1,9 +1,10 @@
 # -*- coding: utf-8 -*-
-"""离线验证 Maya 命名空间选区；Maya API 由内存场景替身提供，不替代 Maya 实机验证。"""
+"""普通 Python 运行离线验证。使用 mayapy 执行本文件并附加 --maya-smoke 可验证 USD 和 FBX 往返。"""
 
 import importlib.util
 from pathlib import Path
 import sys
+import tempfile
 from types import ModuleType, SimpleNamespace
 import unittest
 from unittest.mock import MagicMock, patch
@@ -24,7 +25,8 @@ class ZionChaosClothNamespaceTests(unittest.TestCase):
 		self.temporary = set()
 		self.mc = MagicMock(spec=[
 			"ls", "listRelatives", "nodeType", "polyColorSet", "currentUnit", "objExists",
-			"sets", "duplicate", "polyTriangulate", "upAxis", "delete"
+			"sets", "duplicate", "polyTriangulate", "upAxis", "delete",
+			"attributeQuery", "getAttr", "polyListComponentConversion"
 		])
 		self.mc.ls.side_effect = self._ls
 		self.mc.listRelatives.side_effect = lambda node, **kwargs: [node + "Shape"] if kwargs.get("shapes") else []
@@ -47,7 +49,7 @@ class ZionChaosClothNamespaceTests(unittest.TestCase):
 		mesh.getUVSetNames.return_value = ["map1"]
 		mesh.getUVs.return_value = ([0, 1, 0], [0, 0, 1])
 		mesh.getPolygonVertices.return_value = [0, 1, 2]
-		mesh.getPolygonUVid.side_effect = lambda face, corner, uv_set: corner
+		mesh.getAssignedUVs.return_value = ([3], [0, 1, 2])
 		mesh.getColorSetNames.return_value = []
 		om2 = ModuleType("maya.api.OpenMaya")
 		om2.MSelectionList = MagicMock()
@@ -148,6 +150,365 @@ class ZionChaosClothNamespaceTests(unittest.TestCase):
 		self.assertFalse(self.temporary)
 		self.assertEqual(self.members, original_members)
 
+	def _face_scene(self, common_vertex=False):
+		mesh = "|Render_Cape"
+		self.transforms = [mesh, "|Sim_Cape", "|Sim_Trim"]
+		self.members = {"Left": [mesh + ".f[0]"], "Right": [mesh + ".f[1]"], "Pin_Waist": [mesh + ".f[0]"]}
+		self.targets = {"Left": "Cape, Trim, Cape", "Right": ""}
+		self.mc.getAttr.side_effect = lambda attr: self.targets[attr.split(".")[0]]
+		self.mc.attributeQuery.side_effect = lambda attr, node, **kwargs: node in self.targets
+		self.mc.ls.side_effect = lambda nodes=None, **kwargs: (
+			[mesh + ".f[%d]" % i for i in range(3)] if nodes == mesh + ".f[*]" else self._ls(nodes, **kwargs)
+		)
+		self.mc.polyListComponentConversion.side_effect = lambda faces, **kwargs: (
+			[mesh + ".vtx[5]"] if common_vertex and mesh + ".f[2]" not in faces else
+			[f.replace(".f[", ".vtx[") for f in faces]
+		)
+		return EXPORTER.scan_maya_cloth_scene(skm_mode=True)
+
+	def test_face_set_overrides_mesh_and_excludes_brushes(self):
+		"""普通笔刷不参与绑定，剩余面继承同名区块，显式空值为静态。"""
+		bindings, faces = EXPORTER._collect_skm_blocks(self._face_scene())
+		self.assertEqual(bindings, {"Left": ["Cape", "Trim"], "Right": [], "Cape": ["Cape"]})
+		self.assertEqual(faces["Cape"], ["|Render_Cape.f[2]"])
+
+	def test_render_face_sets_follow_scan_scope(self):
+		"""未命名高模的首次绑定可选，模拟网格笔刷、点集和未扫描角色不出现在面集列表。"""
+		self._face_scene()
+		self.transforms.append("|Helmet")
+		self.members.update({
+			"Armor": ["|Helmet.f[0]"], "SimBrush": ["|Sim_Cape.f[0]"],
+			"Other": ["|Other.f[0]"], "Pin_Vertex": ["|Helmet.vtx[2]"]
+		})
+		scan = EXPORTER.scan_maya_cloth_scene(skm_mode=True)
+		self.assertEqual(scan["render_face_sets"], ["Armor", "Left", "Pin_Waist", "Right"])
+		self.assertEqual(set(scan["binding_sets"]), {"Left", "Right"})
+
+	def test_binding_input_checks_targets_before_write(self):
+		"""允许中英文逗号和多目标，拼错名称或只输入分隔符不能覆盖现有绑定。"""
+		keys = ["Cape", "Trim"]
+		self.assertEqual(EXPORTER._binding_input(" Trim，Cape, Trim ", keys), "Trim,Cape")
+		self.assertEqual(EXPORTER._binding_input("  ", keys), "")
+		for value in ("Sim_Cape", "Cape,Missing", "， ,"):
+			with self.subTest(value=value), self.assertRaises(ValueError):
+				EXPORTER._binding_input(value, keys)
+
+	def test_binding_panel_and_bundled_guide(self):
+		"""使用 Maya 自带 Qt 检查写入前提示、空值与继承状态，以及随包指南。"""
+		try:
+			_, widgets, _, _ = EXPORTER._get_qt_modules()
+		except ImportError:
+			self.skipTest("需要 Maya 自带的 PySide")
+		app = widgets.QApplication.instance() or widgets.QApplication([])
+		self._face_scene()
+		ui = ModuleType("maya.OpenMayaUI")
+		ui.MQtUtil = SimpleNamespace(mainWindow=lambda: None)
+		sys.modules["maya"].OpenMayaUI = ui
+		sys.modules["maya.api.OpenMaya"].MGlobal = MagicMock()
+		self.mc.undoInfo = MagicMock()
+		self.mc.objExists.side_effect = lambda attr: attr.split(".")[0] in self.targets
+		self.mc.setAttr = lambda attr, value, **kwargs: self.targets.update({attr.split(".")[0]: value})
+		self.mc.deleteAttr = lambda attr: self.targets.pop(attr.split(".")[0])
+		with patch.dict(sys.modules, {"maya.OpenMayaUI": ui}), \
+				patch.object(EXPORTER, "_extract_maya_combined_mesh", return_value=MagicMock()), \
+				patch.object(EXPORTER, "validate_cloth_export_bundle", return_value=[]):
+			dialog = EXPORTER.ZionToolMain()
+			self.addCleanup(dialog.close)
+			buttons = {b.text(): b for b in dialog.findChildren(widgets.QPushButton)}
+			next(c for c in dialog.findChildren(widgets.QCheckBox) if c.text().startswith("仅模拟")).click()
+			sets, targets = dialog.findChildren(widgets.QComboBox)
+			sets.setCurrentText("Right")
+			entry = next(e for e in dialog.findChildren(widgets.QLineEdit) if e.placeholderText().startswith("模拟区块名"))
+			log = dialog.findChild(widgets.QPlainTextEdit)
+			self.assertIn("2 块参与模拟，1 块纯蒙皮", log.toPlainText())
+			state = next(l for l in dialog.findChildren(widgets.QLabel) if "已写入" in l.text())
+			self.assertIn("纯蒙皮", state.text())
+			targets.setCurrentText("Trim")
+			buttons["添加目标"].click()
+			self.assertEqual(entry.text(), "Trim")
+			self.assertEqual(self.targets["Right"], "")
+			next(b for b in buttons.values() if b.text().startswith("2.")).click()
+			self.assertIn("尚未写入", log.toPlainText())
+			buttons["写入绑定"].click()
+			self.assertEqual(self.targets["Right"], "Trim")
+			entry.setText("Missing")
+			buttons["写入绑定"].click()
+			self.assertIn("未写入绑定", log.toPlainText())
+			self.assertEqual(self.targets["Right"], "Trim")
+			entry.clear()
+			buttons["写入绑定"].click()
+			self.assertIn("纯蒙皮", state.text())
+			buttons["取消绑定"].click()
+			self.assertNotIn("Right", self.targets)
+			self.assertIn("按网格规则", state.text())
+			buttons["美术速查卡"].click()
+			app.processEvents()
+			guide = dialog.findChild(widgets.QTextBrowser).toPlainText()
+			for phrase in ("独立 CA", "仅模拟 CA", "Apply Clothing Data", "共享顶点", "FrontPanel"):
+				self.assertIn(phrase, guide)
+
+	def test_shared_vertex_rejects_different_targets(self):
+		"""动态与静态交界的归属冲突必须报告发源网格、顶点和两个面集。"""
+		scan = self._face_scene(common_vertex=True)
+		with self.assertRaisesRegex(ValueError, r"Render_Cape.vtx\[5\].*Left.*Right"):
+			EXPORTER._collect_skm_blocks(scan)
+		self.targets["Right"] = "Trim, Cape"
+		bindings, _ = EXPORTER._collect_skm_blocks(scan)
+		self.assertEqual(set(bindings["Right"]), set(bindings["Left"]))
+
+	def test_overlapping_faces_are_rejected(self):
+		scan = self._face_scene()
+		scan["binding_sets"]["Right"] = scan["binding_sets"]["Left"]
+		with self.assertRaisesRegex(ValueError, r"f\[0\].*Left.*Right"):
+			EXPORTER._collect_skm_blocks(scan)
+
+
+class ZionChaosClothMaterialAndSkelTests(unittest.TestCase):
+
+	def _build_two_tri_bundle(self):
+		sim_pts = [(0.0, 0.0, 0.0), (10.0, 0.0, 0.0), (10.0, 0.0, 10.0), (0.0, 0.0, 10.0)]
+		sim_counts = [3, 3]
+		sim_indices = [0, 1, 2, 0, 2, 3]
+		sim_uvs = [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)]
+		sim_mesh = EXPORTER.ZionClothMeshData(
+			prim_name="SimMesh",
+			points=sim_pts,
+			face_vertex_counts=sim_counts,
+			face_vertex_indices=sim_indices,
+			uvs=sim_uvs,
+			uv_interpolation="vertex",
+			patterns=[EXPORTER.ZionClothPatternSubset("UpperBody", [0, 1])],
+			weight_maps={"SimMask": [0.0, 0.5, 1.0, 0.25]},
+			skin_joints=["pelvis", "spine_01"],
+			skin_vertex_influences=[[(0, 0.8), (1, 0.2)], [(0, 1.0)], [(1, 1.0)], [(0, 0.5), (1, 0.5)]]
+		)
+		ren_mesh = EXPORTER.ZionClothMeshData(
+			prim_name="RenderMesh",
+			points=sim_pts,
+			face_vertex_counts=sim_counts,
+			face_vertex_indices=sim_indices,
+			uvs=sim_uvs,
+			uv_interpolation="vertex",
+			patterns=[EXPORTER.ZionClothPatternSubset("UpperBody", [0, 1])],
+			material_subsets=[
+				EXPORTER.ZionClothMaterialSubset("MI_ClothA", [0]),
+				EXPORTER.ZionClothMaterialSubset("MI_ClothB", [1], unreal_material_path="/Game/Test/MI_ClothB")
+			],
+			skin_joints=["pelvis", "spine_01"],
+			skin_vertex_influences=[[(0, 1.0)], [(0, 0.5), (1, 0.5)], [(1, 1.0)], [(0, 0.25), (1, 0.75)]]
+		)
+		return sim_mesh, ren_mesh
+
+	def test_ascii_export_emits_material_bind_and_usd_skel_without_breaking_cloth_root(self):
+		"""ASCII USD 同时写出 Materials/materialBind 与 Skeleton/SkelBindingAPI，且根仍保持 Scope + ClothRootAPI。"""
+		sim_mesh, ren_mesh = self._build_two_tri_bundle()
+		with tempfile.TemporaryDirectory() as tmpdir:
+			out_usda = Path(tmpdir) / "test_bundle.usda"
+			issues = EXPORTER.export_cloth_bundle_to_usd(
+				str(out_usda),
+				"CA_TestCloth",
+				sim_mesh,
+				ren_mesh,
+				prefer_pxr=False
+			)
+			self.assertFalse([i for i in issues if i.severity == "ERROR"])
+			text = out_usda.read_text(encoding="utf-8")
+
+		self.assertIn('def Scope "CA_TestCloth"', text)
+		self.assertIn('prepend apiSchemas = ["ClothRootAPI"]', text)
+		self.assertNotIn("SkelRoot", text)
+		self.assertIn('def Scope "Materials"', text)
+		self.assertIn('def Material "MI_ClothA"', text)
+		self.assertIn('def Material "MI_ClothB"', text)
+		self.assertIn('asset info:unreal:sourceAsset = @/Game/Test/MI_ClothB@', text)
+		self.assertIn('uniform token familyName = "materialBind"', text)
+		self.assertIn('def GeomSubset "Mat_MI_ClothA"', text)
+		self.assertIn('def GeomSubset "Mat_MI_ClothB"', text)
+		self.assertIn('def Skeleton "Skeleton"', text)
+		self.assertIn('uniform token[] joints = ["pelvis", "spine_01"]', text)
+		self.assertIn('"SkelBindingAPI"', text)
+		self.assertIn('int[] primvars:skel:jointIndices', text)
+		self.assertIn('float[] primvars:skel:jointWeights', text)
+		self.assertIn('elementSize = 2', text)
+		# SimMask 应自动映射为 MaxDistance
+		self.assertIn('float[] primvars:chaos:weightMap:MaxDistance', text)
+		self.assertNotIn('primvars:chaos:weightMap:SimMask', text)
+
+	def test_default_material_and_unassigned_faces_emit_warnings_only(self):
+		"""默认材质与未分配材质面仅产生 WARNING，不阻断导出。"""
+		sim_mesh, ren_mesh = self._build_two_tri_bundle()
+		ren_mesh.material_subsets = [EXPORTER.ZionClothMaterialSubset("lambert1", [0])]
+		issues = EXPORTER.validate_cloth_export_bundle(sim_mesh, ren_mesh)
+		codes = {i.code: i.severity for i in issues}
+		self.assertEqual(codes.get("RENDER_DEFAULT_MATERIAL"), "WARNING")
+		self.assertEqual(codes.get("RENDER_UNASSIGNED_MATERIAL_FACES"), "WARNING")
+
+
+class ZionChaosClothSimOnlyTests(unittest.TestCase):
+
+	def setUp(self):
+		"""共用测试网格，以便比较同一组板片在两条导出路径下的结果。"""
+		self.folder = tempfile.TemporaryDirectory()
+		self.addCleanup(self.folder.cleanup)
+		self.path = Path(self.folder.name) / "Cloth.usda"
+		self.sim = EXPORTER.ZionClothMeshData(
+			"SimMesh", [(0, 0, 0), (1, 0, 0), (0, 1, 0), (1, 1, 0)], [3, 3], [0, 1, 2, 2, 1, 3],
+			[(0, 0), (1, 0), (0, 1), (1, 1)],
+			patterns=[EXPORTER.ZionClothPatternSubset("L", [0]), EXPORTER.ZionClothPatternSubset("R", [1])],
+			weight_maps={"MaxDistance": [0, 1, 0, 1]}
+		)
+
+	def test_old_mode_still_requires_render_mesh(self):
+		with self.assertRaisesRegex(ValueError, "EMPTY_RENDER_MESH"):
+			EXPORTER.export_cloth_bundle_to_usd(self.path, "Cloth", self.sim, None, prefer_pxr=False)
+		render = EXPORTER.ZionClothMeshData("RenderMesh", self.sim.points, [3, 3],
+			self.sim.face_vertex_indices, self.sim.uvs, patterns=self.sim.patterns)
+		EXPORTER.export_cloth_bundle_to_usd(self.path, "Cloth", self.sim, render, prefer_pxr=False)
+		usd = self.path.read_text(encoding="utf-8")
+		self.assertIn('def Mesh "RenderMesh"', usd)
+		self.assertNotIn('def Scope "ClothBindings"', usd)
+
+	def test_ascii_exports_only_sim_and_relationships(self):
+		self.sim.skin_joints = ["root"]
+		self.sim.skin_vertex_influences = [[(0, 1.0)]] * 4
+		EXPORTER.export_cloth_bundle_to_usd(self.path, "Cloth", self.sim, None,
+			prefer_pxr=False, skm_bindings={"Outer": ["L", "R"], "L": []})
+		usd = self.path.read_text(encoding="utf-8")
+		self.assertNotIn("RenderMesh", usd)
+		self.assertIn('def Scope "ClothBindings"', usd)
+		self.assertIn('rel chaos:simTarget = [</Cloth/SimMesh/L>, </Cloth/SimMesh/R>]', usd)
+		self.assertIn('rel chaos:simTarget = []', usd)
+		self.assertIn('primvars:chaos:weightMap:MaxDistance', usd)
+		self.assertIn('primvars:skel:jointIndices = [0, 0, 0, 0]', usd)
+
+	def test_sim_only_respects_weight_alias_options(self):
+		"""仅模拟导出与独立 CA 使用同一套权重改名配置。"""
+		self.sim.weight_maps["SimMask"] = self.sim.weight_maps.pop("MaxDistance")
+		for enabled, renames, expected in ((False, None, "SimMask"), (True, {"SimMask": "Custom"}, "Custom"), (True, None, "MaxDistance")):
+			with self.subTest(expected=expected):
+				EXPORTER.export_cloth_bundle_to_usd(self.path, "Cloth", self.sim, None,
+					prefer_pxr=False, skm_bindings={"Outer": ["L", "R"]},
+					apply_standard_weight_aliases=enabled, weight_map_renames=renames)
+				self.assertIn("primvars:chaos:weightMap:" + expected, self.path.read_text(encoding="utf-8"))
+				self.sim.weight_maps["SimMask"] = self.sim.weight_maps.pop(expected)
+
+	def test_invalid_bindings_block_export(self):
+		for bindings in ({}, {"Left": ["Missing"]}, {"B": ["L"], "b": ["R"]}, {"None": []}):
+			with self.subTest(bindings=bindings), self.assertRaises(ValueError):
+				EXPORTER.export_cloth_bundle_to_usd(self.path, "Cloth", self.sim, None,
+					prefer_pxr=False, skm_bindings=bindings)
+			self.assertFalse(self.path.exists())
+
+	def test_failed_usd_publish_restores_old_fbx(self):
+		fbx = self.path.with_suffix(".fbx")
+		previous = b"old"
+		fbx.write_bytes(previous)
+		staged = fbx.with_name("new.fbx")
+		staged.write_bytes(b"new")
+		with self.assertRaises(OSError):
+			EXPORTER._publish_pair(str(self.path), str(self.path), str(staged), str(fbx))
+		self.assertEqual(fbx.read_bytes(), previous)
+
+
+def _maya_smoke():
+	"""在独立 Maya 进程创建临时蒙皮模型，验证同材质三组面集、两种 USD 后端和 FBX 回读。"""
+	from maya import cmds as mc
+	mc.loadPlugin("fbxmaya")
+	mc.loadPlugin("mayaUsdPlugin")
+	from pxr import Usd
+
+	panels = []
+	for index in range(3):
+		panel = mc.polyPlane(sx=1, sy=1, ch=False, cuv=0)[0]
+		mc.move(index * 2, 0, 0, panel)
+		panels.append(panel)
+	mesh = mc.polyUnite(*panels, ch=False, name="Render_Cape")[0]
+	sim_l = mc.polyPlane(name="Sim_L", sx=1, sy=1, ch=False)[0]
+	sim_r = mc.polyPlane(name="Sim_R", sx=1, sy=1, ch=False)[0]
+	mc.move(2, 0, 0, sim_r)
+	mc.select(clear=True)
+	root = mc.joint(name="root")
+	child = mc.joint(name="child", p=(1, 0, 0))
+	for node in (mesh, sim_l, sim_r):
+		mc.skinCluster([root, child], node, tsb=True)
+	mc.polyColorSet(sim_l, create=True, colorSet="SimMask", representation="RGB")
+	mc.polyColorSet(sim_l, currentColorSet=True, colorSet="SimMask")
+	mc.polyColorPerVertex(sim_l + ".vtx[*]", rgb=(0.5, 0.5, 0.5))
+	bindings = {"Sel_Left": ["L"], "Sel_Right": ["L", "R"], "Sel_Static": []}
+	for index, (name, targets) in enumerate(bindings.items()):
+		mc.sets(mesh + ".f[%d]" % index, name=name)
+		mc.addAttr(name, longName="zionSimTargets", dataType="string")
+		mc.setAttr(name + ".zionSimTargets", ",".join(targets), type="string")
+
+	with tempfile.TemporaryDirectory() as folder:
+		path = Path(folder) / "CA_Sample.usda"
+		mc.select(mesh, sim_l, sim_r, replace=True)
+		EXPORTER.export_maya_cloth_to_usd(str(path), "CA_Test", only_selected=True, skm_mode=True)
+		assert mc.ls(selection=True) == [mesh, sim_l, sim_r]
+		assert mc.polyEvaluate(mesh, face=True) == 3
+		scan = EXPORTER.scan_maya_cloth_scene(skm_mode=True)
+		assert scan["render_face_sets"] == sorted(bindings), scan["render_face_sets"]
+		sim = EXPORTER._extract_maya_combined_mesh(scan["sim_entries"], "SimMesh", True,
+			color_set_weight_names=scan["weight_color_sets"], check_sim_skin=True)
+		ascii_path = str(Path(folder) / "CA_Ascii.usda")
+		EXPORTER.export_cloth_bundle_to_usd(ascii_path, "CA_Test", sim, None, skm_bindings=bindings, prefer_pxr=False)
+		for usd in (str(path), ascii_path):
+			stage = Usd.Stage.Open(usd)
+			cloth = stage.GetDefaultPrim()
+			assert not cloth.GetChild("RenderMesh")
+			assert not cloth.GetChild("Materials")
+			assert "SimMeshDataAPI" in Path(usd).read_text(encoding="utf-8")
+			assert len(cloth.GetChild("SimMesh").GetAttribute("primvars:skel:jointWeights").Get()) == 16
+			assert list(cloth.GetChild("SimMesh").GetAttribute("primvars:chaos:weightMap:MaxDistance").Get()) == [0.5] * 4 + [1.0] * 4
+			for name, targets in bindings.items():
+				rel = cloth.GetChild("ClothBindings").GetChild(name).GetRelationship("chaos:simTarget")
+				assert rel and list(map(str, rel.GetTargets())) == ["/CA_Test/SimMesh/" + t for t in targets]
+
+		# 在同一场景切回独立 CA，面集属性不应取代原有的网格配对和材质分区。
+		mc.addAttr(mesh, longName="zionSimTargets", dataType="string")
+		mc.setAttr(mesh + ".zionSimTargets", "L,R", type="string")
+		for name, components in (("ClothA", ".f[0:1]"), ("ClothB", ".f[2]")):
+			shader = mc.shadingNode("lambert", asShader=True, name=name)
+			group = mc.sets(renderable=True, noSurfaceShader=True, empty=True, name=name + "SG")
+			mc.connectAttr(shader + ".outColor", group + ".surfaceShader")
+			mc.sets(mesh + components, edit=True, forceElement=group)
+		standalone = Path(folder) / "CA_Standalone.usda"
+		mc.select(mesh, sim_l, sim_r, replace=True)
+		EXPORTER.export_maya_cloth_to_usd(str(standalone), "CA_Test", only_selected=True)
+		assert not standalone.with_suffix(".fbx").exists()
+		stage = Usd.Stage.Open(str(standalone))
+		cloth = stage.GetDefaultPrim()
+		assert not cloth.GetChild("ClothBindings")
+		render = cloth.GetChild("RenderMesh")
+		assert not render.GetAttribute("primvars:st")
+		assert len(render.GetAttribute("primvars:skel:jointWeights").Get()) == 24
+		assert len(cloth.GetChild("SimMesh").GetAttribute("primvars:skel:jointWeights").Get()) == 16
+		assert [str(t) for t in render.GetChild("Cape").GetRelationship("chaos:simTarget").GetTargets()] == [
+			"/CA_Test/SimMesh/L", "/CA_Test/SimMesh/R"]
+		for name, indices in (("ClothA", [0, 1, 2, 3]), ("ClothB", [4, 5])):
+			subset = render.GetChild("Mat_" + name)
+			assert list(subset.GetAttribute("indices").Get()) == indices
+			assert list(map(str, subset.GetRelationship("material:binding").GetTargets())) == ["/CA_Test/Materials/" + name]
+
+		mc.file(new=True, force=True)
+		mc.file(path.with_suffix(".fbx").as_posix(), i=True, type="FBX", prompt=False)
+		assert len(mc.ls(type="skinCluster")) == 1
+		assert set(mc.ls(type="joint")) == {"root", "child"}
+		assert mc.polyEvaluate(mesh, face=True) == 6 and mc.polyEvaluate(mesh, uvcoord=True) == 0
+		assert not mc.polyColorSet(mesh, query=True, allColorSets=True)
+		for index, name in enumerate(bindings):
+			members = mc.sets("ZionCloth_" + name, query=True)
+			assert mc.ls(members, flatten=True) == [mesh + ".f[%d]" % i for i in (index * 2, index * 2 + 1)]
+	print("Maya standalone CA and Sim Only USD + FBX smoke OK")
+
 
 if __name__ == "__main__":
-	unittest.main()
+	if sys.argv[1:] == ["--maya-smoke"] and Path(sys.executable).stem.lower() == "mayapy":
+		import maya.standalone
+		maya.standalone.initialize(name="python")
+		try:
+			_maya_smoke()
+		finally:
+			maya.standalone.uninitialize()
+	else:
+		unittest.main()

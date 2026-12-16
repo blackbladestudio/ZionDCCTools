@@ -22,7 +22,7 @@ if /i "%~1"=="/nopause" (
 	if /i "%~2"=="/nopause" set "NOPAUSE=1"
 )
 
-set "VERSION=1.3.0"
+set "VERSION=1.4.0"
 if exist "%SCRIPT_DIR%VERSION" (
 	set /p VERSION=<"%SCRIPT_DIR%VERSION"
 ) else if exist "%SCRIPT_DIR%..\VERSION" (

@@ -2,6 +2,13 @@
 
 BlackBlade Studio 内部 DCC 工具集（建议设为 **Private** 仓库，通过 **GitHub Releases + BlackBladeHub** 分发更新）。
 
+## 角色布料导出
+
+在 Maya 中打开 **ZionTools → 全部工具分类 → 绑定 → 角色分块布料USD导出工具**。查看 [美术速查卡](Maya/ZionTools/docs/ZionClothGuide.md)，也可在导出窗口内直接打开。速查卡随核心包分发。
+
+- 默认保留独立 CA，按网格配对，USD 包含模拟与渲染几何、材质分区和可用的 UsdSkel 蒙皮。
+- 1.4.0 支持仅模拟 CA + 完整 SKM。导出配套 USD 和 FBX，在包含 CL 20759 的工程中通过 SKM 的 Clothing 面板应用。可在同一材质 Section 内用多个 Maya 面集指定目标。
+
 ## 目录结构
 
 ```text

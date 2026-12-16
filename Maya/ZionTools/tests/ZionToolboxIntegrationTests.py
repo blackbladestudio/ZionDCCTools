@@ -20,8 +20,14 @@ def _make_fake_maya(user_app_dir):
 	controls = {"statusFieldButton": "StatusLineLayout"}
 	warnings = []
 
+	try:
+		import PySide6  # noqa: F401
+		_qt_ver_str, _maya_ver_str = "6.8.3", "2027"
+	except ImportError:
+		_qt_ver_str, _maya_ver_str = "5.15.2", "2024"
+
 	cmds = types.ModuleType("maya.cmds")
-	cmds.about = lambda **k: "5.15.2" if k.get("qtVersion") else ("2024" if k.get("version") else False)
+	cmds.about = lambda **k: _qt_ver_str if k.get("qtVersion") else (_maya_ver_str if k.get("version") else False)
 	cmds.internalVar = lambda **k: str(user_app_dir) + os.sep
 	cmds.warning = lambda msg: warnings.append(str(msg))
 	cmds.inViewMessage = lambda **k: None
