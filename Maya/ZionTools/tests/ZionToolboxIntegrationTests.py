@@ -144,8 +144,10 @@ class ZionToolboxIntegrationTests(unittest.TestCase):
 
 					# 1. 运行数据与 AssetHive 配置必须落入用户可写目录，而非 P4 源码树
 					fw_root = Zion_ToolsMenu.find_hh()
-					self.assertTrue(str(fw_root).startswith(str(user_app / "ZionTools_UserData")))
-					self.assertTrue(str(ZionAssetHive._config_path()).startswith(str(user_app / "ZionTools_UserData")))
+					# Windows 临时路径可能使用短文件名或不同大小写。
+					user_data = (user_app / "ZionTools_UserData").resolve()
+					self.assertIn(user_data, fw_root.resolve().parents)
+					self.assertIn(user_data, Path(ZionAssetHive._config_path()).resolve().parents)
 					self.assertTrue(Path(ZionGroomExporter.SPEC_PATH).is_file())
 					self.assertIsInstance(ZionGroomExporter.load_spec(), dict)
 
