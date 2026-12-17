@@ -100,6 +100,11 @@ def extract_alpha_channel_from_image(qimage):
 		+ 0.587 * rgba[:, :, 1].astype(np.float32)
 		+ 0.114 * rgba[:, :, 2].astype(np.float32)
 	) / 255.0
+	# 兼容无 Alpha 的深灰底发片图（如背景亮度 ~0.08）：自动扣除暗背景底噪以适配默认阈值
+	bg_floor = float(np.percentile(luma, 5))
+	peak = float(luma.max())
+	if 1e-4 < bg_floor < 0.25 and (peak - bg_floor) > 0.1:
+		luma = np.clip((luma - bg_floor) / (1.0 - bg_floor), 0.0, 1.0)
 	return luma, False
 
 
