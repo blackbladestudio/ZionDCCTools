@@ -919,6 +919,59 @@ class TestZionHairCardMayaIntegration(unittest.TestCase):
 		if cmds.objExists("hardwareRenderingGlobals"):
 			self.assertEqual(int(cmds.getAttr("hardwareRenderingGlobals.transparencyAlgorithm")), 5)
 
+	def test_legacy_direct_shape_layer_compatibility(self):
+		"""兼容旧版本直接把发片 Mesh Shape 挂在图层组下且元数据位于 Shape 上的历史场景（如 PJZ_HairCards_Scene.ma）。"""
+		import maya.cmds as cmds
+		from Modeling import ZionHairCardMaya as mayaio
+
+		strands = mayaio.extract_strands_from_maya_selection([self.curve_grp])[:3]
+		cfg = core.CardLayerConfig.from_dict(self.spec["default_layers"][0])
+		mesh_path, _ = mayaio.build_or_rebuild_layer(
+			cfg, self.slots, strands=strands, scalp_mesh=self.scalp, proxy_mesh=self.proxy
+		)
+
+		# 模拟旧场景结构：移除 message 连接，将 Shape 直接挂到图层组下并把 zionHairCardMeta 迁到 Shape
+		linfo = mayaio.list_scene_layers()[0]
+		layer_grp = linfo["group"]
+		meta = mayaio._get_card_meta(mesh_path)
+		orig_shape = cmds.listRelatives(mesh_path, shapes=True, type="mesh", fullPath=True)[0]
+		cmds.parent(orig_shape, layer_grp, shape=True, relative=True)
+		cmds.delete(mesh_path)
+		if cmds.attributeQuery(mayaio.MSG_ATTR_CARDS, node=layer_grp, exists=True):
+			cmds.deleteAttr(f"{layer_grp}.{mayaio.MSG_ATTR_CARDS}")
+		legacy_shape = cmds.listRelatives(layer_grp, shapes=True, type="mesh", fullPath=True)[0]
+		mayaio._set_json_attr(legacy_shape, mayaio.CARD_META_ATTR, meta)
+
+		# 1. list_scene_layers 应自动识别旧场景图层及正确统计
+		legacy_layers = mayaio.list_scene_layers()
+		self.assertEqual(len(legacy_layers), 1)
+		self.assertEqual(legacy_layers[0]["mesh"], legacy_shape)
+		self.assertEqual(legacy_layers[0]["stats"]["cards"], 3)
+
+		# 2. 单卡热更新、显隐隔离、图层着色与校验均应正常工作
+		cmds.select(f"{layer_grp}.f[0]", replace=True)
+		self.assertEqual(len(mayaio.select_source_curves_from_selection()), 1)
+		cmds.select(f"{layer_grp}.f[0]", replace=True)
+		self.assertEqual(
+			mayaio.apply_override_to_selected_cards(
+				{"width_scale": 1.4}, self.slots, scalp_mesh=self.scalp, proxy_mesh=self.proxy
+			),
+			1,
+		)
+		self.assertTrue(mayaio.set_layer_display_state(cfg.name, show_cards=False, show_curves=True))
+		self.assertFalse(bool(cmds.getAttr(f"{legacy_shape}.visibility")))
+		self.assertTrue(bool(cmds.getAttr(f"{mayaio._get_layer_curves_group(layer_grp)}.visibility")))
+		self.assertEqual(mayaio.toggle_layer_color_mode(True), 1)
+		self.assertEqual(mayaio.toggle_layer_color_mode(False), 1)
+
+		# 3. 重建后应自动迁移为独立 *_Cards 子 Transform，且无遗留直接 Shape
+		new_mesh, new_stats = mayaio.build_or_rebuild_layer(
+			cfg, self.slots, strands=None, scalp_mesh=self.scalp, proxy_mesh=self.proxy
+		)
+		self.assertTrue(new_mesh.endswith(f"|{cfg.name}_Cards"))
+		self.assertEqual(new_stats["cards"], 3)
+		self.assertEqual(cmds.listRelatives(layer_grp, shapes=True, type="mesh") or [], [])
+
 
 class TestZionHairCardUI(unittest.TestCase):
 	def test_ui_smoke_and_alpha_uv_workflow(self):

@@ -82,6 +82,84 @@ def _get_json_attr(node, attr_name):
 		return None
 
 
+def _get_card_meta(mesh_node):
+	"""读取发片网格元数据（兼容新版本挂在 *_Cards Transform 与旧场景直接挂在 Mesh Shape 上的属性）。"""
+	if not mesh_node or not cmds.objExists(mesh_node):
+		return None
+	meta = _get_json_attr(mesh_node, CARD_META_ATTR)
+	if meta is not None:
+		return meta
+	ntype = cmds.nodeType(mesh_node)
+	if ntype == "transform":
+		for sh in (cmds.listRelatives(mesh_node, shapes=True, type="mesh", noIntermediate=True, fullPath=True) or []):
+			meta = _get_json_attr(sh, CARD_META_ATTR)
+			if meta is not None:
+				return meta
+	elif ntype == "mesh":
+		ps = cmds.listRelatives(mesh_node, parent=True, fullPath=True) or []
+		if ps:
+			return _get_json_attr(ps[0], CARD_META_ATTR)
+	return None
+
+
+def _set_card_meta(mesh_node, meta):
+	"""写回发片网格元数据（若旧场景原属性位于 Mesh Shape 上则就地更新）。"""
+	if not mesh_node or not cmds.objExists(mesh_node):
+		return
+	if cmds.nodeType(mesh_node) == "transform" and not cmds.attributeQuery(CARD_META_ATTR, node=mesh_node, exists=True):
+		for sh in (cmds.listRelatives(mesh_node, shapes=True, type="mesh", noIntermediate=True, fullPath=True) or []):
+			if cmds.attributeQuery(CARD_META_ATTR, node=sh, exists=True):
+				_set_json_attr(sh, CARD_META_ATTR, meta)
+				return
+	_set_json_attr(mesh_node, CARD_META_ATTR, meta)
+
+
+def _resolve_layer_cards_mesh(layer_grp):
+	"""解析图层对应的发片网格节点（优先 message 绑定，次选 *_Cards 子节点，回退兼容旧场景直接挂在图层组下的 Mesh Shape）。"""
+	if not layer_grp or not cmds.objExists(layer_grp):
+		return None
+	card_mesh = _resolve_message_link(layer_grp, MSG_ATTR_CARDS)
+	if card_mesh and cmds.objExists(card_mesh):
+		return card_mesh
+	sub = cmds.listRelatives(layer_grp, children=True, fullPath=True) or []
+	card_mesh = next(
+		(
+			s for s in sub
+			if s.rsplit("|", 1)[-1].endswith("_Cards")
+			and cmds.listRelatives(s, shapes=True, type="mesh", noIntermediate=True)
+		),
+		None,
+	)
+	if card_mesh:
+		return card_mesh
+	direct_shapes = cmds.listRelatives(layer_grp, shapes=True, type="mesh", noIntermediate=True, fullPath=True) or []
+	return direct_shapes[0] if direct_shapes else None
+
+
+def _delete_legacy_direct_shapes(layer_grp):
+	"""清理旧版本直接挂在图层组 Transform 下的遗留 Mesh Shape，避免重建后出现双层重叠网格。"""
+	if not layer_grp or not cmds.objExists(layer_grp):
+		return
+	direct_shapes = cmds.listRelatives(layer_grp, shapes=True, type="mesh", fullPath=True) or []
+	if direct_shapes:
+		cmds.delete(direct_shapes)
+
+
+def _duplicate_clean_mesh(src_node, name):
+	"""安全复制发片网格为干净独立 Transform（兼容旧场景传入挂在图层组下的 Mesh Shape，不携带 *_Curves 子组）。"""
+	if cmds.nodeType(src_node) == "mesh":
+		ps = cmds.listRelatives(src_node, parent=True, fullPath=True) or []
+		if not ps:
+			raise RuntimeError(f"无法复制无父节点的网格形状: {src_node}")
+		dup = cmds.duplicate(ps[0], rr=True, name=name)[0]
+		dup_long = (cmds.ls(dup, long=True) or [dup])[0]
+		child_transforms = cmds.listRelatives(dup_long, children=True, type="transform", fullPath=True) or []
+		if child_transforms:
+			cmds.delete(child_transforms)
+		return dup
+	return cmds.duplicate(src_node, rr=True, name=name)[0]
+
+
 def _ensure_message_attr(node, attr_name):
 	if not cmds.attributeQuery(attr_name, node=node, exists=True):
 		cmds.addAttr(node, longName=attr_name, attributeType="message")
@@ -756,6 +834,7 @@ def build_or_rebuild_layer(
 	prev_linked_mesh = _resolve_message_link(layer_grp, MSG_ATTR_CARDS)
 	if prev_linked_mesh and cmds.objExists(prev_linked_mesh) and prev_linked_mesh.rsplit("|", 1)[-1] != mesh_name:
 		cmds.delete(prev_linked_mesh)
+	_delete_legacy_direct_shapes(layer_grp)
 
 	mesh_path = create_or_replace_card_mesh(card_data, mesh_name, parent=layer_grp, lock_normals=True)
 	if mesh_path and float(proxy_normal_blend) > 1e-4:
@@ -1039,10 +1118,11 @@ def ingest_external_card_meshes(
 		curves_grp_name = f"{layer_config.name}_Curves"
 		mesh_name = f"{layer_config.name}_Cards"
 
-		# 清理旧目标网格
+		# 清理旧目标网格（含旧场景遗留的直接挂在图层组下的 Mesh Shape）
 		for ch in (cmds.listRelatives(layer_grp, children=True, fullPath=True) or []):
 			if ch.rsplit("|", 1)[-1] == mesh_name:
 				cmds.delete(ch)
+		_delete_legacy_direct_shapes(layer_grp)
 
 		# 非破坏性复制源网格（保留原 GS/HCC 动态节点）
 		for idx, src in enumerate(transforms):
@@ -1141,14 +1221,11 @@ def list_scene_layers(root_group=ROOT_GROUP_NAME):
 		if not cfg_dict:
 			continue
 		cfg = core.CardLayerConfig.from_dict(cfg_dict)
-		sub = cmds.listRelatives(ch, children=True, fullPath=True) or []
-		card_mesh = _resolve_message_link(ch, MSG_ATTR_CARDS)
-		if not card_mesh:
-			card_mesh = next((s for s in sub if s.rsplit("|", 1)[-1].endswith("_Cards") and cmds.listRelatives(s, shapes=True, type="mesh")), None)
+		card_mesh = _resolve_layer_cards_mesh(ch)
 		stats = {"cards": 0, "triangles": 0}
 		preserve_mesh = False
 		if card_mesh:
-			meta = _get_json_attr(card_mesh, CARD_META_ATTR) or {}
+			meta = _get_card_meta(card_mesh) or {}
 			stats = meta.get("stats") or {"cards": 0, "triangles": int(cmds.polyEvaluate(card_mesh, triangle=True) or 0)}
 			preserve_mesh = bool(meta.get("preserve_mesh", False))
 		layers.append({
@@ -1197,7 +1274,7 @@ def refresh_vertex_colors(mesh_name, layer_config, color_set_name="colorSet1", u
 	"""按新顶点色通道映射无损刷新已有发片网格（含外部接管发片）的 RGBA 顶点色。"""
 	if not cmds.objExists(mesh_name):
 		return
-	meta = _get_json_attr(mesh_name, CARD_META_ATTR)
+	meta = _get_card_meta(mesh_name)
 	fn_mesh, _ = _get_mesh_fn(mesh_name)
 	n_verts = fn_mesh.numVertices
 	if n_verts == 0:
@@ -1356,14 +1433,12 @@ def select_source_curves_from_selection(show_curves_group=True):
 		if not cmds.objExists(obj):
 			continue
 		# 兼容选中 Shape 或 Transform（含旧场景直接挂在图层组下的 Shape）
-		meta = _get_json_attr(obj, CARD_META_ATTR)
+		meta = _get_card_meta(obj)
 		t_obj = obj
 		if cmds.nodeType(t_obj) == "mesh":
 			ps = cmds.listRelatives(t_obj, parent=True, fullPath=True) or []
 			if ps:
 				t_obj = ps[0]
-				if not meta:
-					meta = _get_json_attr(t_obj, CARD_META_ATTR)
 
 		# 向上查找含 *_Curves 子组的发片层节点
 		curves_grp = None
@@ -1432,7 +1507,7 @@ def select_card_roots_or_tips(target_meshes, mode="roots", uv0_name="map1", root
 		fn_mesh, dag = _get_mesh_fn(mesh)
 		if uv0_name not in list(fn_mesh.getUVSetNames() or []):
 			continue
-		meta = _get_json_attr(mesh, CARD_META_ATTR)
+		meta = _get_card_meta(mesh)
 		v_groups = _iter_card_vertex_groups(meta, fn_mesh.numVertices)
 
 		uv0_per_vert, has_uv0 = _read_mesh_uv0_per_vertex(fn_mesh, uv0_name=uv0_name)
@@ -1554,7 +1629,7 @@ def randomize_cards_uv_slots(
 		if uv0_name not in list(fn_mesh.getUVSetNames() or []):
 			continue
 
-		meta = _get_json_attr(mesh_name, CARD_META_ATTR) or {}
+		meta = _get_card_meta(mesh_name) or {}
 		face_groups = _iter_card_face_groups(meta, fn_mesh.numPolygons)
 		if not face_groups:
 			continue
@@ -1626,7 +1701,7 @@ def randomize_cards_uv_slots(
 		fn_mesh.updateSurface()
 		if meta:
 			meta["card_slot_indices"] = new_slots
-			_set_json_attr(mesh_name, CARD_META_ATTR, meta)
+			_set_card_meta(mesh_name, meta)
 
 	return total_cards_updated
 
@@ -1667,7 +1742,7 @@ def generate_lod_meshes(
 				continue
 			# 外部精修层在 LOD0 直接沿用英雄网格副本，保留手工造型与 UV0
 			if lod_name == "LOD0" and preserve_external_lod0 and src_layer.get("preserve_mesh") and src_layer.get("mesh") and cmds.objExists(src_layer["mesh"]):
-				dup = cmds.duplicate(src_layer["mesh"], rr=True, name=f"__tmp_{lod_name}_{cfg.name}")[0]
+				dup = _duplicate_clean_mesh(src_layer["mesh"], f"__tmp_{lod_name}_{cfg.name}")
 				dup = cmds.parent(dup, lod_root)[0]
 				dup = (cmds.ls(dup, long=True) or [dup])[0]
 				per_lod_meshes.append(dup)
@@ -1751,7 +1826,7 @@ def collect_maya_mesh_metrics(target_meshes, uv0_name="map1", uv1_name="rootUV")
 					uv0_oob += 1
 
 			# 校验 Root 是否在纹理顶部 (Maya V_max)
-			meta = _get_json_attr(m, CARD_META_ATTR)
+			meta = _get_card_meta(m)
 			if meta and meta.get("preserve_mesh") and meta.get("stats") and "root_top_ratio" in meta["stats"]:
 				card_cnt = max(1, int(meta["stats"].get("cards", 1)))
 				root_top_checks += card_cnt
@@ -1892,8 +1967,9 @@ def export_ue5_fbx(target_meshes, out_fbx_path, export_mode="both", z_up=True, l
 			elif valid_src:
 				dups = []
 				for i, s in enumerate(valid_src):
-					d = cmds.duplicate(s, name=f"__exp_mesh_{i}")[0]
-					cmds.parent(d, world=True)
+					d = _duplicate_clean_mesh(s, f"__exp_mesh_{i}")
+					if cmds.listRelatives(d, parent=True):
+						cmds.parent(d, world=True)
 					dups.append(d)
 				if len(dups) > 1:
 					comb = cmds.polyUnite(dups, constructionHistory=False, mergeUVSets=True, name="HairCards_Mesh")[0]
@@ -1914,8 +1990,9 @@ def export_ue5_fbx(target_meshes, out_fbx_path, export_mode="both", z_up=True, l
 			src_for_cards = valid_src if valid_src else [lod_meshes["LOD0"]["mesh"]]
 			dups = []
 			for i, s in enumerate(src_for_cards):
-				d = cmds.duplicate(s, name=f"__exp_card_{i}")[0]
-				cmds.parent(d, world=True)
+				d = _duplicate_clean_mesh(s, f"__exp_card_{i}")
+				if cmds.listRelatives(d, parent=True):
+					cmds.parent(d, world=True)
 				dups.append(d)
 			if len(dups) > 1:
 				comb = cmds.polyUnite(dups, constructionHistory=False, mergeUVSets=True, name="HairCards_GroomCards")[0]
@@ -1983,8 +2060,12 @@ def resolve_selected_cards_and_curves(nodes=None, root_group=ROOT_GROUP_NAME):
 		m = linfo.get("mesh")
 		if m and cmds.objExists(m):
 			mesh_to_layer[m] = l_idx
-			for sh in (cmds.listRelatives(m, shapes=True, type="mesh", fullPath=True) or []):
-				mesh_to_layer[sh] = l_idx
+			if cmds.nodeType(m) == "mesh":
+				for ps in (cmds.listRelatives(m, parent=True, fullPath=True) or []):
+					mesh_to_layer[ps] = l_idx
+			else:
+				for sh in (cmds.listRelatives(m, shapes=True, type="mesh", fullPath=True) or []):
+					mesh_to_layer[sh] = l_idx
 
 	def _record(l_idx, c_idx):
 		entry = layer_data[l_idx]
@@ -2012,7 +2093,7 @@ def resolve_selected_cards_and_curves(nodes=None, root_group=ROOT_GROUP_NAME):
 			if l_idx is None:
 				continue
 			m = layer_data[l_idx]["layer"]["mesh"]
-			meta = _get_json_attr(m, CARD_META_ATTR)
+			meta = _get_card_meta(m)
 			if not meta:
 				continue
 			groups = (
@@ -2074,7 +2155,7 @@ def update_cards_inplace(
 		return 0
 
 	mesh_path = target["mesh"]
-	meta = _get_json_attr(mesh_path, CARD_META_ATTR) or {}
+	meta = _get_card_meta(mesh_path) or {}
 	if meta.get("preserve_mesh") or not meta.get("card_vertex_ranges"):
 		return 0
 
@@ -2196,7 +2277,7 @@ def update_cards_inplace(
 	fn_mesh.updateSurface()
 
 	meta["card_slot_indices"] = slot_indices_meta
-	_set_json_attr(mesh_path, CARD_META_ATTR, meta)
+	_set_card_meta(mesh_path, meta)
 	return updated_cards
 
 
@@ -2940,7 +3021,10 @@ def set_layer_display_state(
 
 
 def _get_mesh_shading_group(mesh_node):
-	shapes = cmds.listRelatives(mesh_node, shapes=True, type="mesh", fullPath=True) or []
+	if cmds.nodeType(mesh_node) == "mesh":
+		shapes = [mesh_node]
+	else:
+		shapes = cmds.listRelatives(mesh_node, shapes=True, type="mesh", fullPath=True) or []
 	if not shapes:
 		return None
 	sgs = cmds.listConnections(shapes[0], type="shadingEngine") or []
