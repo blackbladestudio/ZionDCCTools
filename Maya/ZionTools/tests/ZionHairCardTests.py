@@ -413,6 +413,48 @@ class TestZionHairCardCore(unittest.TestCase):
 		self.assertLess(abs(float(np.dot(n_tr[0], n_tr[2]))), 0.1)
 
 
+
+	def test_advanced_udim_rotation(self):
+		slot = core.UVSlot.from_dict(core.UVSlot(udim=1013, rotation=90).to_dict())
+		np.testing.assert_allclose(slot.map_uv(.2, .7), (2.3, 1.2))
+		cfg = core.CardLayerConfig(profile="flat", flip_u_prob=0.)
+		strand = core.StrandInput(points=np.array([[0., 0., 0.], [1., 1., 0.]]))
+		card = core.build_single_card_geometry(strand, 0, cfg, [slot])
+		np.testing.assert_allclose(card["uv0"][:2], [[2., 1.], [2., 2.]])
+		np.testing.assert_allclose(card["uv1"], .5)
+
+	def test_advanced_shell_uv_solidify_and_spacing(self):
+		cfg = core.CardLayerConfig(profile="cross", length_segments=4, shell_slots=[0, 1],
+			shell_flips=[False, True], flip_u_prob=0., uv_spacing=[[0., 0.], [.5, .2], [1., 1.]], thickness_cm=.1)
+		cfg = core.CardLayerConfig.from_dict(cfg.to_dict())
+		slots = [core.UVSlot(u_max=.3), core.UVSlot(u_min=.7)]
+		strand = core.StrandInput(points=np.array([[0., 0., 0.], [0., 10., 0.]]))
+		card = core.build_single_card_geometry(strand, 0, cfg, slots)
+		self.assertEqual(len(card["vertices"]), 40)
+		np.testing.assert_allclose(card["uv0"][[0, 4, 20]], [[0., 1.], [0., .8], [1., 1.]])
+		edges = {}
+		for quad in card["poly_connects"].reshape(-1, 4):
+			for i, j in zip(quad, np.roll(quad, -1)):
+				edges[i, j] = edges.get((i, j), 0) + 1
+		self.assertTrue(all(n == 1 and edges.get((j, i)) == 1 for (i, j), n in edges.items()))
+		cfg.uv_spacing = [[0., 0.], [.5, 0.], [1., 1.]]
+		with self.assertRaises(ValueError):
+			core.build_single_card_geometry(strand, 0, cfg, slots)
+
+	def test_advanced_sculpt_modes(self):
+		pts = np.array([[0., 0., 0.], [1., 1., 0.], [0., 2., 0.]])
+		for mode in ("smooth", "move", "scale", "extend", "cut"):
+			result, _, touched = core.apply_sculpt_brush_stroke(pts, pts[:, :2], (1,1), 20, (.2, 0, 0),
+				mode=mode, drag_amount=.1, lock_length=False)
+			self.assertTrue(touched)
+			np.testing.assert_allclose(pts[0], result[0])
+			self.assertFalse(np.allclose(pts, result))
+			if mode == "smooth":
+				self.assertLess(result[1, 0], 1.)
+			if mode == "cut":
+				self.assertLess(result[-1, 1], 2.)
+
+
 class TestZionHairCardMayaIntegration(unittest.TestCase):
 	@classmethod
 	def setUpClass(cls):
@@ -451,6 +493,231 @@ class TestZionHairCardMayaIntegration(unittest.TestCase):
 
 	def tearDown(self):
 		shutil.rmtree(self.tmp_dir, ignore_errors=True)
+
+	def _advanced_setup(self):
+		import maya.cmds as cmds
+		from Modeling import ZionHairCardMaya as scene
+		src = cmds.listRelatives(self.curve_grp, children=True, fullPath=True)[:3]
+		cfg = core.CardLayerConfig(name="Hero", profile="cross")
+		result, = scene.create_editable_layers(cfg, self.slots, "nurbsCurve", nodes=src)
+		return cfg, result["mesh"], cmds.listRelatives(result["curves_group"], children=True, fullPath=True)
+
+	def test_advanced_curve_warp_and_bake(self):
+		import maya.cmds as cmds
+		from Modeling import ZionHairCardEdit as edit
+		obj = cmds.polyCube(w=5, h=.2, d=.2, sx=6, ch=False)[0]
+		path = cmds.curve(p=[(0,0,0), (0,4,0), (3,5,0), (6,6,0)], degree=3)
+		warped = edit.warp_mesh_copy([obj, path], axis=2)
+		static = edit.bake_warp_copy()
+		def points(name):
+			return np.asarray(cmds.xform(name + ".vtx[*]", q=True, t=True, ws=True)).reshape(-1, 3)
+		self.assertFalse(np.allclose(points(obj), points(warped)))
+		np.testing.assert_allclose(points(warped), points(static), atol=1e-5)
+		cmds.move(2, 0, 0, path, r=True)
+		np.testing.assert_allclose(points(warped), points(static) + [2, 0, 0], atol=1e-5)
+		self.assertFalse(cmds.listHistory(static, pruneDagObjects=True))
+
+	def test_advanced_reopen_bundle_and_uv(self):
+		import maya.cmds as cmds
+		from Modeling import ZionHairCardEdit as edit, ZionHairCardMaya as scene
+		cfg, mesh, guides = self._advanced_setup()
+		ctrl = edit.bind_guides(guides[:2])
+		scene.randomize_cards_uv_slots([mesh], self.slots, allowed_indices=[4], preserve_density=False)
+		cmds.file(rename=os.path.join(self.tmp_dir, "bundle.ma"))
+		filepath = cmds.file(save=True, type="mayaAscii", force=True)
+		cmds.file(new=True, force=True)
+		cmds.file(filepath, open=True, force=True)
+		sync = scene.LiveCurveSyncController(lambda: None)
+		try:
+			self.assertEqual(sync.start(cfg.name), 3)
+			cmds.move(1, 0, 0, ctrl + ".cv[2]", relative=True)
+			self.assertEqual(sync.consume_dirty_indices(), [0, 1])
+			mesh, _ = scene.build_or_rebuild_layer(cfg, scene.load_scene_atlas())
+			self.assertEqual(scene._get_card_meta(mesh)["card_slot_indices"], [4, 4, 4])
+		finally:
+			sync.stop()
+
+	def test_advanced_viewport_ray_and_drag(self):
+		import maya.cmds as cmds
+		from Modeling import ZionHairCardMaya as scene
+		_, plugin = scene.ensure_phase3_plugins_loaded()
+		class View:
+			def viewToWorld(self, x, y, origin, direction):
+				origin.x, origin.y, origin.z = x, y, 30.
+				direction.x, direction.y, direction.z = 0., 0., -1.
+				return self
+
+			def getCamera(self):
+				return scene._get_dag_path("frontShape")
+
+		hit = plugin._raycast_scalp(View(), 0, 150, self.scalp, offset_cm=0.)
+		self.assertIsNotNone(hit)
+		np.testing.assert_allclose(hit, [0, 150, 10], atol=1e-4)
+		np.testing.assert_allclose(plugin._world_delta_from_screen_drag(View(), hit, 0, 150, 1, 151),
+			[1, 1, 0], atol=1e-4)
+
+	def test_advanced_copy_layer(self):
+		import maya.cmds as cmds
+		from Modeling import ZionHairCardEdit as edit, ZionHairCardMaya as scene
+		cfg, mesh, guides = self._advanced_setup()
+		source, = scene.list_scene_layers()
+		copy = edit.duplicate_layer(source, "CopyLayer", self.slots)
+		cmds.delete(source["group"])
+		new_mesh, stats = scene.build_or_rebuild_layer(copy, self.slots)
+		self.assertEqual(stats["cards"], 3)
+		self.assertTrue(cmds.objExists(new_mesh))
+
+	def test_advanced_bundle_release_and_restore(self):
+		import maya.cmds as cmds
+		from Modeling import ZionHairCardEdit as edit
+		cfg, mesh, guides = self._advanced_setup()
+		original = [edit._points(g) for g in guides]
+		for restore in (True, False):
+			ctrl = edit.bind_guides(guides[:2], count=5)
+			for g, pts in zip(guides, original):
+				np.testing.assert_allclose(edit._points(g), pts, atol=2e-5)
+			cmds.move(2, 0, 0, ctrl, relative=True)
+			for i in range(3):
+				np.testing.assert_allclose(edit._points(guides[i]), original[i] + [2 if i < 2 else 0, 0, 0], atol=2e-5)
+			edit.release_bundle(restore, nodes=[ctrl])
+			self.assertFalse(cmds.ls("zionBundle_*"))
+			np.testing.assert_allclose(edit._points(guides[0]), original[0] + [0 if restore else 2, 0, 0], atol=2e-5)
+
+	def test_advanced_duplicate_rebuild_random_combine_heal(self):
+		import maya.cmds as cmds
+		from Modeling import ZionHairCardEdit as edit, ZionHairCardMaya as scene
+		cfg, mesh, guides = self._advanced_setup()
+		copy, = edit.edit_guides("duplicate", self.slots, nodes=[guides[1]])
+		verts = np.asarray(cmds.xform(mesh + ".vtx[*]", q=True, ws=True, t=True)).reshape(4, -1, 3)
+		np.testing.assert_allclose(verts[1], verts[3], atol=1e-5)
+		edit.edit_guides("rebuild", self.slots, nodes=[copy], count=8)
+		before = edit._points(copy)
+		self.assertEqual(len(before), 8)
+		edit.edit_guides("random", self.slots, nodes=[copy], jitter=.15, pin_tip=True)
+		np.testing.assert_allclose(edit._points(copy)[[0, -1]], before[[0, -1]])
+		self.assertFalse(np.allclose(edit._points(copy), before))
+		edit.edit_guides("freeze", self.slots, nodes=[copy])
+		self.assertFalse(edit.edit_guides("reverse", self.slots, nodes=[copy]))
+		group = edit.extract_guides([copy])
+		self.assertTrue(cmds.objExists(group))
+		cmds.delete(mesh)
+		with self.assertRaises(RuntimeError):
+			edit.combine_layers(scene.list_scene_layers())
+		edit.heal_layer(cfg.name, self.slots)
+		self.assertTrue(cmds.objExists(mesh))
+		scene.create_editable_layers(cfg, self.slots, "nurbsCurve", nodes=[group])
+		layers = scene.list_scene_layers()
+		baked = edit.combine_layers(layers)
+		self.assertEqual(cmds.polyEvaluate(baked, face=True), sum(cmds.polyEvaluate(l["mesh"], face=True) for l in layers))
+
+	def test_advanced_contact_and_atlas(self):
+		import maya.cmds as cmds
+		from Modeling import ZionHairCardMaya as scene
+		cfg, mesh, guides = self._advanced_setup()
+		cfg.root_contact = 1.
+		cfg.root_embed_cm = 0.
+		self.slots[0].name = "CustomAtlasSlot"
+		mesh, _ = scene.build_or_rebuild_layer(cfg, self.slots, scalp_mesh=self.scalp)
+		self.assertEqual(scene.load_scene_atlas()[0].name, "CustomAtlasSlot")
+		self.assertEqual(scene.update_cards_inplace(cfg.name, [0], cfg, self.slots, scalp_mesh=self.scalp), 1)
+		fn, _ = scene._get_mesh_fn(self.scalp)
+		mesh_fn, _ = scene._get_mesh_fn(mesh)
+		for p in mesh_fn.getPoints(scene.om2.MSpace.kWorld)[:2]:
+			self.assertLess(p.distanceTo(fn.getClosestPoint(p, scene.om2.MSpace.kWorld)[0]), 1e-4)
+
+	def test_native_guides_keep_order_and_source_after_rebuild(self):
+		import maya.cmds as cmds
+		from Modeling import ZionHairCardMaya as mayaio
+
+		cfg = core.CardLayerConfig(name="Native", profile="flat", root_embed_cm=0.0)
+		cmds.move(2, 0, 0, self.curve_grp, relative=True)
+		sources = cmds.listRelatives(self.curve_grp, children=True, fullPath=True)
+		result, = mayaio.create_editable_layers(
+			cfg, self.slots, "nurbsCurve", nodes=[self.curve_grp, sources[0]],
+		)
+		self.assertEqual(result["stats"]["cards"], 12)
+		guides = cmds.listRelatives(result["curves_group"], children=True, fullPath=True)
+		self.assertEqual(len(guides), len(sources))
+		for guide, src in zip(guides, sources):
+			np.testing.assert_allclose(cmds.xform(guide + ".cv[*]", q=True, ws=True, t=True),
+				cmds.xform(src + ".cv[*]", q=True, ws=True, t=True), atol=1e-5)
+		cmds.delete(self.curve_grp)
+		mesh, _ = mayaio.build_or_rebuild_layer(cfg, self.slots)
+		def points():
+			return np.array(cmds.xform(mesh + ".vtx[*]", q=True, ws=True, t=True)).reshape(-1, 3)
+		before = points()
+		ranges = mayaio._get_card_meta(mesh)["card_vertex_ranges"]
+		for guide, (start, end) in zip(guides, ranges):
+			np.testing.assert_allclose(before[start:start + 2].mean(axis=0),
+				cmds.pointPosition(guide + ".cv[0]", world=True), atol=1e-5)
+		cmds.move(2, 0, 0, guides[4], relative=True)
+		self.assertEqual(mayaio.update_cards_inplace(cfg.name, [4], cfg, self.slots), 1)
+		start, end = ranges[4]
+		before[start:end, 0] += 2
+		np.testing.assert_allclose(points(), before, atol=1e-5)
+
+	def test_native_mesh_groups_and_safe_repeated_create(self):
+		import maya.cmds as cmds
+		from Modeling import ZionHairCardMaya as mayaio
+
+		cfg = core.CardLayerConfig(name="fromMesh", width_cm=2.0, profile="flat", root_embed_cm=0)
+		cards = [cmds.polyPlane(w=w, h=8, sx=1, sy=4, axis=(0, 0, 1), ch=False)[0] for w in (1, 3)]
+		groups = [cmds.group(card, name=f"Group{i}") for i, card in enumerate(cards)]
+		cmds.move(5, 0, 0, groups[1], relative=True)
+		results = mayaio.create_editable_layers(cfg, self.slots, "mesh", nodes=groups, separate=True)
+		self.assertEqual([r["config"].name for r in results], ["Hair_Group0", "Hair_Group1"])
+		for i, r in enumerate(results):
+			crv, = cmds.listRelatives(r["curves_group"], children=True, fullPath=True)
+			self.assertAlmostEqual(mayaio.get_curve_card_override(crv)["width_scale"], (0.5, 1.5)[i])
+			self.assertEqual(r["stats"]["cards"], 1)
+			self.assertEqual(cmds.polyUVSet(cards[i], q=True, allUVSets=True), ["map1"])
+			self.assertIn("rootUV", cmds.polyUVSet(r["mesh"], q=True, allUVSets=True))
+			self.assertEqual(mayaio.apply_override_to_selected_cards({"width_scale": 1.1}, self.slots, nodes=[crv]), 1)
+		second, = mayaio.create_editable_layers(
+			cfg, self.slots, "mesh", nodes=[groups[0], self.scalp, self.proxy, results[1]["mesh"]],
+			separate=True, scalp_mesh=self.scalp, proxy_mesh=self.proxy,
+		)
+		self.assertEqual(second["config"].name, "Hair_Group0_02")
+		self.assertEqual(second["stats"]["cards"], 1)
+		self.assertEqual(len(mayaio.list_scene_layers()), 3)
+		self.assertTrue(all(cmds.objExists(n) for n in groups + cards))
+
+	def test_native_scene_round_trip_without_original_mesh(self):
+		import maya.cmds as cmds
+		from Modeling import ZionHairCardMaya as mayaio
+
+		src = cmds.polyPlane(w=1.5, h=8, sx=1, sy=4, axis=(1, 0, 0), ch=False)[0]
+		cfg = core.CardLayerConfig(name="RoundTrip", profile="flat", width_cm=1.5)
+		result, = mayaio.create_editable_layers(cfg, self.slots, "mesh", nodes=[src])
+		cmds.delete(src)
+		mayaio.assign_preview_shader([result["mesh"]])
+		cmds.file(rename=os.path.join(self.tmp_dir, "native.ma"))
+		path = cmds.file(save=True, type="mayaAscii", force=True)
+		cmds.file(new=True, force=True)
+		cmds.file(path, open=True, force=True)
+		layer, = mayaio.list_scene_layers()
+		self.assertFalse(layer["preserve_mesh"])
+		mesh, stats = mayaio.build_or_rebuild_layer(layer["config"], self.slots)
+		self.assertEqual(stats["cards"], 1)
+		self.assertEqual(mayaio._get_mesh_shading_group(mesh), "ZionHairCard_PreviewSG")
+		self.assertTrue(mayaio.update_cards_inplace(cfg.name, [0], layer["config"], self.slots))
+		lods = mayaio.generate_lod_meshes(lod_presets=self.spec["lod_presets"], uv_slots=self.slots)
+		self.assertEqual(set(lods), {"LOD0", "LOD1", "LOD2"})
+
+	def test_native_guide_direction_and_failed_batch(self):
+		import maya.cmds as cmds
+		from Modeling import ZionHairCardMaya as mayaio
+
+		cfg = core.CardLayerConfig(name="Editable")
+		src = cmds.curve(d=1, p=[(0, 170, 0), (0, 160, 0)])
+		closed = cmds.circle(ch=False)[0]
+		with self.assertRaises(RuntimeError):
+			mayaio.create_editable_layers(cfg, self.slots, "nurbsCurve", nodes=[src, closed], separate=True)
+		self.assertFalse(mayaio.list_scene_layers())
+		result, = mayaio.create_editable_layers(cfg, self.slots, "nurbsCurve", nodes=[src], scalp_mesh=self.scalp)
+		guide, = cmds.listRelatives(result["curves_group"], children=True, fullPath=True)
+		self.assertAlmostEqual(cmds.pointPosition(guide + ".cv[0]", world=True)[1], 160.0)
+		self.assertAlmostEqual(cmds.pointPosition(src + ".cv[0]", world=True)[1], 170.0)
 
 	def test_full_maya_pipeline_lods_validation_and_dual_fbx_export(self):
 		import maya.cmds as cmds
@@ -862,6 +1129,13 @@ class TestZionHairCardMayaIntegration(unittest.TestCase):
 		self.assertTrue(cmds.objExists(new_crv))
 		self.assertEqual(mayaio.list_scene_layers()[0]["stats"]["cards"], 5)
 
+		# 新图层的第一笔必须落到指定层，不能回落到已存在的第一层。
+		new_cfg = core.CardLayerConfig(name="NewPaintLayer")
+		mayaio.activate_interactive_brush("place", new_cfg.name, new_cfg, self.slots, scalp_mesh=self.scalp)
+		ctx_mod.commit_placed_stroke_to_layer(raw_stroke)
+		counts = {l["config"].name: l["stats"]["cards"] for l in mayaio.list_scene_layers()}
+		self.assertEqual(counts, {cfg.name: 5, new_cfg.name: 1})
+
 		# 5. 清理叠加状态与退出笔刷
 		mayaio.refresh_xray_overlay_for_layer(cfg.name, enabled=False)
 		self.assertFalse(ov_mod.get_overlay_state()["xray_enabled"])
@@ -974,6 +1248,75 @@ class TestZionHairCardMayaIntegration(unittest.TestCase):
 
 
 class TestZionHairCardUI(unittest.TestCase):
+	def test_advanced_ui_template_and_uv_box(self):
+		import maya.cmds as cmds
+		from Modeling import ZionHairCardTool as tool
+		cmds.file(new=True, force=True)
+		win = tool.ZionHairCardWindow()
+		try:
+			for button in tool._HOTKEYS.values():
+				if button.startswith("btn_"):
+					self.assertTrue(hasattr(win, button))
+			win.cmb_templates.setEditText("Braids")
+			win.sp_thickness.setValue(.025)
+			win.shell_controls[1][0].setValue(3)
+			win._shape_template(True)
+			canvas = win.uv_canvas
+			box = canvas._edit_box("draw", 6, (.6, .6), (.2, .1))
+			canvas._finish_box(box, 6)
+			self.assertEqual(len(win.uv_slots), 7)
+			canvas.restore_edit()
+			self.assertEqual(len(win.uv_slots), 6)
+			canvas.restore_edit(redo=True)
+			self.assertEqual(len(win.uv_slots), 7)
+			self.assertEqual(win.uv_slots[-1].v_min, .1)
+		finally:
+			win.close()
+		win = tool.ZionHairCardWindow()
+		try:
+			self.assertEqual(len(win.uv_slots), 7)
+			win._shape_template(False)
+			self.assertAlmostEqual(win.sp_thickness.value(), .025)
+			self.assertEqual(win.shell_controls[1][0].value(), 3)
+		finally:
+			win.close()
+
+	def test_native_ui_without_adapter(self):
+		import maya.cmds as cmds
+		from unittest.mock import patch
+		from PySide6 import QtWidgets
+		from Modeling import ZionHairCardTool as tool
+
+		cmds.file(new=True, force=True)
+		src = cmds.curve(d=1, p=[(0, 0, 0), (0, 6, 0)])
+		cmds.select(src, replace=True)
+		with patch.dict(sys.modules, {"Modeling.ZionHairCardAdapters": None}), \
+				patch.object(QtWidgets.QMessageBox, "warning") as warn:
+			win = tool.ZionHairCardWindow()
+			try:
+				self.assertFalse(win.btn_legacy_import.isChecked())
+				win.btn_native_curves.click()
+				warn.assert_not_called()
+				self.assertTrue(win._live_sync.active)
+				self.assertEqual(win.tabs.currentIndex(), 1)
+				self.assertEqual(win._live_sync.layer_name, win._current_layer().name)
+				guide, = cmds.ls(selection=True, long=True)
+				self.assertNotEqual(guide, "|" + src)
+				cmds.move(1, 0, 0, guide + ".cv[1]", relative=True)
+				self.assertEqual(win._live_sync.consume_dirty_indices(), [0])
+				win._assign_uv_slot(3)
+				win._on_rebuild_current_from_curves()
+				layer, = tool.mayaio.list_scene_layers()
+				self.assertEqual(tool.mayaio._get_card_meta(layer["mesh"])["card_slot_indices"], [3])
+				cmds.select(src, replace=True)
+				win.btn_native_curves.click()
+				self.assertEqual(win._current_layer().name, "Base_Dense_02")
+				win.lst_layers.setCurrentRow(0)
+				self.assertEqual(win._live_sync.layer_name, "Base_Dense")
+				warn.assert_not_called()
+			finally:
+				win.close()
+
 	def test_ui_smoke_and_alpha_uv_workflow(self):
 		from PySide6 import QtCore, QtGui, QtWidgets
 		from Modeling import ZionHairCardTool as tool
@@ -1018,7 +1361,7 @@ class TestZionHairCardUI(unittest.TestCase):
 			self.assertEqual(len(win.uv_slots), 4)
 
 			# Phase 2, 3 & 4 UI 冒烟：单卡精修子页签 + 笔刷 + 7 截面 + 双 Ramp + CustomProfileDialog + Color Mode + FillCountPopup
-			self.assertEqual(win.sub_tabs_geo.count(), 2)
+			self.assertEqual(win.sub_tabs_geo.count(), 4)
 			self.assertEqual(win.cmb_ov_uv_slot.count(), 5)  # 跟随图层 + 4 个槽位
 			self.assertEqual(win.cmb_profile.count(), 7)
 			self.assertTrue(hasattr(win, "btn_brush_sculpt"))
@@ -1059,6 +1402,8 @@ if __name__ == "__main__":
 	suite.addTests(loader.loadTestsFromTestCase(TestZionHairCardMayaIntegration))
 	suite.addTests(loader.loadTestsFromTestCase(TestZionHairCardUI))
 	result = unittest.TextTestRunner(verbosity=2, stream=sys.stdout).run(suite)
+	import maya.standalone
+	maya.standalone.uninitialize()
 	sys.stdout.flush()
 	sys.stderr.flush()
 	os._exit(0 if result.wasSuccessful() else 1)

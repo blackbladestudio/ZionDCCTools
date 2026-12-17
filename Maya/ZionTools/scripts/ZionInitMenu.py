@@ -108,3 +108,11 @@ def init_zion_tool_menu():
 
 if __name__ == "__main__":
 	init_zion_tool_menu()
+	if not cmds.about(batch=True):
+		try:
+			import Zion_ToolsMenu
+			with Zion_ToolsMenu.zion_import_scope():
+				from Modeling import ZionHairCardSync
+				ZionHairCardSync.install()
+		except Exception as exc:
+			cmds.warning(u"[ZionTools] 启动发片场景联动失败: %s" % exc)

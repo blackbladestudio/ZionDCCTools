@@ -12,8 +12,12 @@ Zion 插片毛发 Maya 场景桥接模块（支持 Maya 2022–2027）。
 """
 
 import gc
+from bisect import bisect_right
+from functools import lru_cache
+from time import perf_counter
 import json
 import os
+import re
 import tempfile
 
 import maya.api.OpenMaya as om2
@@ -22,6 +26,7 @@ import maya.mel as mel
 import numpy as np
 
 from Modeling import ZionHairCardCore as core
+from Modeling import ZionHairCardSync as sync
 
 try:
 	import alembic.Abc as abc
@@ -41,6 +46,17 @@ MSG_ATTR_CARDS = "zionCardsMesh"
 MSG_ATTR_CURVES = "zionCurvesGroup"
 MSG_ATTR_SCALP = "zionScalpMesh"
 MSG_ATTR_PROXY = "zionProxyMesh"
+# 面板生成的 LOD 是快照。源层在后台改变后，导出时需要重新求值。
+_layer_revision = 0
+
+
+def layer_revision():
+	return _layer_revision
+
+
+def mark_layers_changed():
+	global _layer_revision
+	_layer_revision += 1
 
 
 # ---------------------------------------------------------------------------
@@ -70,6 +86,12 @@ def _set_json_attr(node, attr_name, data):
 	cmds.setAttr(f"{node}.{attr_name}", json.dumps(data, ensure_ascii=False), type="string")
 
 
+@lru_cache(maxsize=8)
+def _parse_card_metadata(raw):
+	"""缓存只读数组，以实际属性字符串为键，重建及撤销自动失效。"""
+	return json.loads(raw)
+
+
 def _get_json_attr(node, attr_name):
 	if not cmds.objExists(node) or not cmds.attributeQuery(attr_name, node=node, exists=True):
 		return None
@@ -77,6 +99,8 @@ def _get_json_attr(node, attr_name):
 	if not raw:
 		return None
 	try:
+		if attr_name == CARD_META_ATTR:
+			return dict(_parse_card_metadata(raw))
 		return json.loads(raw)
 	except (ValueError, TypeError):
 		return None
@@ -534,6 +558,71 @@ def extract_strands_from_maya_selection(nodes=None, source_mode="auto", prefer_g
 # 2. 头皮 & 代理头壳采样 (OM2 MFnMesh)
 # ---------------------------------------------------------------------------
 
+_SURFACE_TREES = {}
+
+
+def _drop_surface(key):
+	entry = _SURFACE_TREES.pop(key, None)
+	if entry is not None:
+		try:
+			om2.MMessage.removeCallback(entry["callback"])
+		except RuntimeError:
+			pass
+
+
+def clear_surface_caches():
+	"""在场景切换和卸载时释放加速结构与 Maya 回调。"""
+	for key in list(_SURFACE_TREES):
+		_drop_surface(key)
+	_NORMAL_MAPS.clear()
+	_parse_card_metadata.cache_clear()
+
+
+def _dirty_surface(node, entry):
+	# Maya 并行求值也可能发出该消息。只打标记，主线程下次查询才重建。
+	entry["dirty"] = True
+
+
+def _surface_intersector(fn):
+	"""复用未变形的头皮与代理加速结构。变换过的网格保留世界空间查询语义。"""
+	dag = fn.getPath()
+	if not dag.inclusiveMatrix().isEquivalent(om2.MMatrix(), 1.e-10):
+		return None
+	node = dag.node()
+	handle = om2.MObjectHandle(node)
+	key = handle.hashCode()
+	entry = _SURFACE_TREES.get(key)
+	if entry and (not entry["handle"].isValid() or entry["handle"].object() != node):
+		_drop_surface(key)
+		entry = None
+	if entry and not entry["dirty"]:
+		return entry["tree"]
+	try:
+		# 拉取几何输出，保证下一次变形能触发从 clean 到 dirty 的回调。
+		fn.findPlug("outMesh", False).asMObject()
+		tree = om2.MMeshIntersector()
+		tree.create(node)
+		if not entry:
+			if len(_SURFACE_TREES) >= 4:
+				_drop_surface(next(iter(_SURFACE_TREES)))
+			entry = {"handle": handle, "dirty": True}
+			entry["callback"] = om2.MNodeMessage.addNodeDirtyCallback(node, _dirty_surface, entry)
+			_SURFACE_TREES[key] = entry
+		entry.update(tree=tree, dirty=False)
+		return tree
+	except RuntimeError:
+		return None
+
+
+def _sample_surface_normals(fn, points):
+	tree = _surface_intersector(fn)
+	if tree is not None:
+		values = [tree.getClosestPoint(p).normal for p in points]
+		return core._normalize_rows(np.asarray([(n.x, n.y, n.z) for n in values]))
+	values = [fn.getClosestNormal(p, om2.MSpace.kWorld)[0] for p in points]
+	return np.asarray([(n.x, n.y, n.z) for n in values])
+
+
 def sample_scalp_for_strands(scalp_mesh, strands, uv1_mode="root_point", root_embed_cm=0.0, uv_set="map1"):
 	"""
 	查询头皮网格：
@@ -554,19 +643,24 @@ def sample_scalp_for_strands(scalp_mesh, strands, uv1_mode="root_point", root_em
 	root_uvs = []
 	vertex_uvs_list = [] if uv1_mode == "per_vertex" else None
 
+	tree = _surface_intersector(fn_scalp)
+	polygon = om2.MItMeshPolygon(fn_scalp.getPath()) if tree and vertex_uvs_list is not None else None
 	embed = float(root_embed_cm)
 	for st in strands:
 		pts = np.asarray(st.points, dtype=np.float64).copy()
 		m = len(pts)
 
 		root_p = om2.MPoint(float(pts[0, 0]), float(pts[0, 1]), float(pts[0, 2]))
-		closest_pt, closest_n, _ = fn_scalp.getClosestPointAndNormal(root_p, om2.MSpace.kWorld)
-		cn_arr = np.array([closest_n.x, closest_n.y, closest_n.z], dtype=np.float64)
-		cp_arr = np.array([closest_pt.x, closest_pt.y, closest_pt.z], dtype=np.float64)
+		if tree:
+			root_hit = tree.getClosestPoint(root_p)
+			closest_pt = om2.MPoint(root_hit.point)
+			closest_n = root_hit.normal.normal()
+		else:
+			closest_pt, closest_n, _ = fn_scalp.getClosestPointAndNormal(root_p, om2.MSpace.kWorld)
 
 		# 平滑根部吸附与微插（影响前 25% 点列，防止拐折突兀）
 		if abs(embed) > 1e-6:
-			target_root = cp_arr - cn_arr * embed
+			target_root = np.asarray([closest_pt[j] - closest_n[j] * embed for j in range(3)])
 			delta = target_root - pts[0]
 			falloff_count = max(1, int(round(m * 0.25)))
 			for k in range(falloff_count):
@@ -586,22 +680,34 @@ def sample_scalp_for_strands(scalp_mesh, strands, uv1_mode="root_point", root_em
 				ruv = (0.5, 0.5)
 		root_uvs.append(ruv)
 
-		# 沿发丝采最近头皮法线
-		sn_arr = np.empty((m, 3), dtype=np.float64)
+		# 沿发丝取贴面法线。根 UV 仍由 Maya 选择接缝侧，其余点复用命中的面。
 		v_uv_arr = np.empty((m, 2), dtype=np.float64) if vertex_uvs_list is not None else None
-		for i in range(m):
-			mp = om2.MPoint(float(pts[i, 0]), float(pts[i, 1]), float(pts[i, 2]))
-			if v_uv_arr is not None and target_uv_set:
+		if tree:
+			hits = [tree.getClosestPoint(om2.MPoint(*p)) for p in pts.tolist()]
+			normals = [hit.normal for hit in hits]
+			sn_arr = core._normalize_rows(np.asarray([(n.x, n.y, n.z) for n in normals]))
+			if v_uv_arr is not None:
+				v_uv_arr[:] = ruv
+				if target_uv_set:
+					for i, hit in enumerate(hits):
+						try:
+							polygon.setIndex(hit.face)
+							v_uv_arr[i] = polygon.getUVAtPoint(om2.MPoint(hit.point), om2.MSpace.kObject, target_uv_set)
+						except RuntimeError:
+							pass
+		else:
+			sn_arr = np.empty((m, 3), dtype=np.float64)
+			for i, point in enumerate(pts.tolist()):
+				mp = om2.MPoint(*point)
 				cpt, cnm, _ = fn_scalp.getClosestPointAndNormal(mp, om2.MSpace.kWorld)
 				sn_arr[i] = (cnm.x, cnm.y, cnm.z)
-				try:
-					vu, vv, _ = fn_scalp.getUVAtPoint(cpt, om2.MSpace.kWorld, target_uv_set)
-					v_uv_arr[i] = (float(vu), float(vv))
-				except Exception:
+				if v_uv_arr is not None:
 					v_uv_arr[i] = ruv
-			else:
-				cnm, _ = fn_scalp.getClosestNormal(mp, om2.MSpace.kWorld)
-				sn_arr[i] = (cnm.x, cnm.y, cnm.z)
+					if target_uv_set:
+						try:
+							v_uv_arr[i] = fn_scalp.getUVAtPoint(cpt, om2.MSpace.kWorld, target_uv_set)[:2]
+						except RuntimeError:
+							pass
 
 		adjusted_strands.append(core.StrandInput(
 			points=pts,
@@ -622,15 +728,9 @@ def sample_proxy_normals_for_mesh(mesh_name, proxy_mesh=None, scalp_mesh=None):
 	"""为目标发片网格的所有顶点采样平滑代理头壳法线（无代理时按球心辐射法线估算）。"""
 	fn_target, _ = _get_mesh_fn(mesh_name)
 	pts = fn_target.getPoints(om2.MSpace.kWorld)
-	n_verts = len(pts)
-	out_normals = np.empty((n_verts, 3), dtype=np.float64)
-
 	if proxy_mesh and cmds.objExists(proxy_mesh):
 		fn_proxy, _ = _get_mesh_fn(proxy_mesh)
-		for i, p in enumerate(pts):
-			n, _ = fn_proxy.getClosestNormal(p, om2.MSpace.kWorld)
-			out_normals[i] = (n.x, n.y, n.z)
-		return out_normals
+		return _sample_surface_normals(fn_proxy, pts)
 
 	# 无代理头壳时，以头皮包围盒中心（偏上 15% 近似颅心）做平滑外辐射法线
 	if scalp_mesh and cmds.objExists(scalp_mesh):
@@ -660,6 +760,7 @@ def create_or_replace_card_mesh(
 	uv1_name="rootUV",
 	color_set_name="colorSet1",
 	lock_normals=True,
+	guide_ids=None,
 ):
 	"""使用 OpenMaya 2.0 一次性批量创建发片网格并写入双 UV、顶点色与锁定法线。"""
 	if card_data.stats.get("vertices", 0) == 0:
@@ -729,17 +830,19 @@ def create_or_replace_card_mesh(
 		edge_ids = list(range(fn_mesh.numEdges))
 		if edge_ids:
 			fn_mesh.setEdgeSmoothings(edge_ids, [True] * len(edge_ids))
+			# Maya 要先完成软边重算，否则下一次求值会覆盖刚写入的自定义法线。
+			fn_mesh.cleanupEdgeSmoothing()
 		m_normals = om2.MVectorArray([
 			om2.MVector(float(n[0]), float(n[1]), float(n[2]))
 			for n in card_data.normals
 		])
-		fn_mesh.setVertexNormals(m_normals, v_indices, om2.MSpace.kWorld)
 		if lock_normals:
 			fn_mesh.lockVertexNormals(v_indices)
+		fn_mesh.setVertexNormals(m_normals, v_indices, om2.MSpace.kWorld)
 
 		fn_mesh.updateSurface()
 
-		# 保存元数据以支持 HairGrabber 类精修、60fps 热更新与规范校验
+		# 保存元数据以支持 HairGrabber 类精修、局部更新与规范校验
 		meta = {
 			"card_vertex_ranges": card_data.card_vertex_ranges,
 			"card_face_ranges": card_data.card_face_ranges,
@@ -747,6 +850,8 @@ def create_or_replace_card_mesh(
 			"card_length_segments": card_data.card_length_segments,
 			"stats": card_data.stats,
 		}
+		if guide_ids:
+			meta["guide_ids"] = guide_ids
 		_set_json_attr(transform_path, CARD_META_ATTR, meta)
 		return transform_path
 	finally:
@@ -769,8 +874,38 @@ def save_strands_to_curve_group(strands, group_name, parent):
 		crv = cmds.parent(crv, grp)[0]
 		if isinstance(st.overrides, dict):
 			set_curve_card_override(crv, st.overrides)
+		if st.root_uv is not None or st.width_hint is not None:
+			_set_json_attr(crv, "zionStrandData", dict(root_uv=st.root_uv, width_hint=st.width_hint))
 	cmds.setAttr(f"{grp}.visibility", False)
 	return grp
+
+
+def _root_projector(scalp_mesh, config):
+	if not scalp_mesh or not config.root_contact:
+		return None
+	fn, _ = _get_mesh_fn(scalp_mesh)
+	tree = _surface_intersector(fn)
+
+	def project(point, embed):
+		if tree:
+			nearest = tree.getClosestPoint(om2.MPoint(*point))
+			hit, normal = om2.MPoint(nearest.point), om2.MVector(nearest.normal).normal()
+		else:
+			hit, normal, _ = fn.getClosestPointAndNormal(om2.MPoint(*point), om2.MSpace.kWorld)
+		target = hit - normal * embed
+		return np.array([target.x, target.y, target.z])
+	return project
+
+
+def save_scene_atlas(uv_slots, root_group=ROOT_GROUP_NAME):
+	if cmds.objExists(root_group) and uv_slots:
+		data = [sl.to_dict() for sl in uv_slots]
+		if _get_json_attr(root_group, "zionUVAtlas") != data:
+			_set_json_attr(root_group, "zionUVAtlas", data)
+
+
+def load_scene_atlas(root_group=ROOT_GROUP_NAME):
+	return [core.UVSlot.from_dict(sl) for sl in (_get_json_attr(root_group, "zionUVAtlas") or [])]
 
 
 def build_or_rebuild_layer(
@@ -793,7 +928,8 @@ def build_or_rebuild_layer(
 		curves_grp = _get_layer_curves_group(layer_grp)
 		if not curves_grp:
 			raise RuntimeError(f"发片层「{layer_config.name}」未找到源曲线组，请先从外部发片或曲线提取生成。")
-		strands = extract_strands_from_nurbs_curves([curves_grp], sample_points=max(16, layer_config.length_segments * 3))
+		guides = ordered_layer_guides(curves_grp, _resolve_layer_cards_mesh(layer_grp), rebuilding=True)
+		strands = _sample_layer_guides(guides, max(16, layer_config.length_segments * 3))
 		raw_mode = False
 	else:
 		raw_mode = True
@@ -808,12 +944,24 @@ def build_or_rebuild_layer(
 	if not processed:
 		raise RuntimeError(f"发片层「{layer_config.name}」抽稀后没有有效发丝。")
 
+	if not raw_mode and len(processed) != len(guides):
+		raise RuntimeError(f"图层「{layer_config.name}」存在无效或零长度引导线，请修复后重建。")
+
 	if raw_mode and layer_config.enable_clumping:
 		processed = core.cluster_strands_to_clumps(processed, layer_config.clump_count, seed=layer_config.seed)
 
 	curves_grp_path = _get_layer_curves_group(layer_grp)
 	if raw_mode and store_curves:
 		curves_grp_path = save_strands_to_curve_group(processed, curves_grp_name, layer_grp)
+		guides = ordered_layer_guides(curves_grp_path)
+		# 首建与后续拖动都按实际 NURBS 取样，避免首次编辑或撤销时折线跳变。
+		sampled = _sample_layer_guides(guides, max(16, layer_config.length_segments * 3))
+		if len(sampled) != len(processed):
+			raise RuntimeError("保存的引导线数量与输入不一致，请检查退化曲线。")
+		processed = sampled
+	guide_ids = None
+	if not raw_mode or store_curves:
+		guide_ids = [om2.MFnDagNode(_get_dag_path(path)).uuid().asString() for path in guides]
 
 	adj_strands, scalp_normals, root_uvs, vert_scalp_uvs = sample_scalp_for_strands(
 		scalp_mesh,
@@ -829,17 +977,25 @@ def build_or_rebuild_layer(
 		scalp_normals_per_strand=scalp_normals,
 		root_uvs_per_strand=root_uvs,
 		vertex_scalp_uvs_per_strand=vert_scalp_uvs,
+		project_root=_root_projector(scalp_mesh, layer_config),
 	)
 
 	prev_linked_mesh = _resolve_message_link(layer_grp, MSG_ATTR_CARDS)
+	preview_sg = _get_mesh_shading_group(prev_linked_mesh) if prev_linked_mesh else None
 	if prev_linked_mesh and cmds.objExists(prev_linked_mesh) and prev_linked_mesh.rsplit("|", 1)[-1] != mesh_name:
 		cmds.delete(prev_linked_mesh)
 	_delete_legacy_direct_shapes(layer_grp)
 
-	mesh_path = create_or_replace_card_mesh(card_data, mesh_name, parent=layer_grp, lock_normals=True)
+	mesh_path = create_or_replace_card_mesh(card_data, mesh_name, parent=layer_grp, lock_normals=True, guide_ids=guide_ids)
+	if mesh_path:
+		cmds.sets(mesh_path, edit=True, forceElement=preview_sg or "initialShadingGroup")
 	if mesh_path and float(proxy_normal_blend) > 1e-4:
-		apply_proxy_normal_transfer([mesh_path], proxy_mesh=proxy_mesh, scalp_mesh=scalp_mesh, blend_weight=proxy_normal_blend, lock_normals=True)
+		apply_proxy_normal_transfer([mesh_path], proxy_mesh=proxy_mesh, scalp_mesh=scalp_mesh, blend_weight=proxy_normal_blend, lock_normals=True, source_normals=card_data.normals)
 
+	if guide_ids and mesh_path:
+		# 在建层时完成面角到法线的索引，避免首次拖动时遍历整个大网格。
+		fn, dag = _get_mesh_fn(mesh_path)
+		_vertex_normal_ids(fn, dag)
 	bind_layer_message_links(
 		layer_grp,
 		cards_mesh=mesh_path,
@@ -849,6 +1005,19 @@ def build_or_rebuild_layer(
 	)
 	layer_config.source_kind = "procedural"
 	_set_json_attr(layer_grp, CONFIG_ATTR, layer_config.to_dict())
+	# 清除已取消的绑定，避免关闭面板后重新套用旧代理或头皮。
+	for attr, node in ((MSG_ATTR_SCALP, scalp_mesh), (MSG_ATTR_PROXY, proxy_mesh)):
+		if not node and _resolve_message_link(layer_grp, attr):
+			_connect_message_link(None, layer_grp, attr)
+	_set_json_attr(layer_grp, "zionProxyBlend", float(proxy_normal_blend))
+	save_scene_atlas(uv_slots, root_group)
+	if root_group == ROOT_GROUP_NAME:
+		if raw_mode and store_curves:
+			color = _get_json_attr(layer_grp, "zionGuideColor")
+			if color:
+				set_guide_color(layer_config.name, color)
+		mark_layers_changed()
+		sync.notify_topology(layer_config.name)
 	return mesh_path, card_data.stats
 
 
@@ -976,19 +1145,8 @@ def _flip_uv_shells_v_inplace(fn_mesh, face_lists, shell_indices, uv0_name="map1
 	return flipped_shells
 
 
-def _enrich_card_mesh_metahuman(
-	mesh_path,
-	layer_config,
-	scalp_mesh=None,
-	proxy_mesh=None,
-	proxy_normal_blend=0.85,
-	auto_fix_uv_root_top=False,
-	uv0_name="map1",
-	uv1_name="rootUV",
-	color_set_name="colorSet1",
-	source_kind="manual_mesh",
-):
-	"""对目标发片网格就地执行 Shell 识别、UV1(rootUV) 写入、RGBA 顶点色烘焙与头壳锁法线。"""
+def _analyze_card_mesh(mesh_path, layer_config, scalp_mesh=None, uv0_name="map1"):
+	"""仅读取几何与 UV，供保真接管和可编辑建片共用。"""
 	fn_mesh, _ = _get_mesh_fn(mesh_path)
 	pts = fn_mesh.getPoints(om2.MSpace.kWorld)
 	n_verts = len(pts)
@@ -1020,7 +1178,7 @@ def _enrich_card_mesh_metahuman(
 				except Exception:
 					scalp_uvs[i] = (0.5, 0.5)
 
-	enriched = core.compute_external_cards_enrichment(
+	return core.compute_external_cards_enrichment(
 		verts_np,
 		poly_counts,
 		poly_connects,
@@ -1033,6 +1191,151 @@ def _enrich_card_mesh_metahuman(
 		uv1_mode=layer_config.uv1_mode,
 		seed=layer_config.seed,
 	)
+
+
+def _copy_open_guide(shape, parent, name, scalp_fn):
+	"""复制世界空间 CV 和节点矢量，不复制输入历史或第三方节点。"""
+	fn = om2.MFnNurbsCurve(_get_dag_path(shape))
+	if fn.form != om2.MFnNurbsCurve.kOpen or fn.length() < 1e-4:
+		raise RuntimeError(f"请选择有长度的开放曲线：{shape}")
+	points = fn.cvPositions(om2.MSpace.kWorld)
+	guide = cmds.curve(
+		name=name, degree=fn.degree, knot=list(fn.knots()),
+		pointWeight=[(p.x, p.y, p.z, p.w) for p in points],
+	)
+	guide = cmds.parent(guide, parent)[0]
+	if scalp_fn is not None:
+		def distance(p):
+			return p.distanceTo(scalp_fn.getClosestPoint(p, om2.MSpace.kWorld)[0])
+		if distance(points[0]) > distance(points[-1]) + 1e-5:
+			cmds.reverseCurve(guide, replaceOriginal=True, constructionHistory=False)
+	source = _curve_transform_path(shape)
+	strand_data = _get_json_attr(source, "zionStrandData")
+	if strand_data:
+		_set_json_attr(guide, "zionStrandData", strand_data)
+	override = _get_json_attr(source, CARD_OVERRIDE_ATTR)
+	if override:
+		set_curve_card_override(guide, override)
+
+
+def _mesh_guides(shapes, cfg, uv_slots, scalp_mesh):
+	"""按多边形连通片提取中心线，拟合单卡覆写，保留原网格。"""
+	strands = []
+	cfg.width_random = cfg.twist_random_deg = 0.0
+	for shape in shapes:
+		data = _analyze_card_mesh(shape, cfg, scalp_mesh)
+		guides = data["centerline_strands"]
+		if not guides or len(guides) != data["stats"]["cards"]:
+			raise RuntimeError(f"无法为每个连通片提取中心线，请检查网格与 UV：{shape}")
+		adjusted, normals, _, _ = sample_scalp_for_strands(scalp_mesh, guides, root_embed_cm=cfg.root_embed_cm)
+		for i, guide in enumerate(guides):
+			guide.overrides = core.fit_card_override(
+				adjusted[i], data["centerline_frames"][i], cfg, uv_slots,
+				scalp_normals=normals[i] if normals is not None else None,
+			)
+			strands.append(guide)
+	return strands
+
+
+def create_editable_layers(
+	template, uv_slots, source_type, nodes=None, separate=False, reserved_names=(),
+	scalp_mesh=None, proxy_mesh=None, proxy_normal_blend=0.0, root_group=ROOT_GROUP_NAME,
+):
+	"""选中曲线或网格直接建片。每个输入只处理一次，已有图层和输入对象保持不动。"""
+	if source_type not in ("mesh", "nurbsCurve"):
+		raise ValueError(source_type)
+	selected = list(nodes) if nodes is not None else (cmds.ls(selection=True, long=True) or [])
+	if not selected or any("." in n for n in selected):
+		raise RuntimeError("请选择完整的曲线、发片网格或它们所在的组。")
+	excluded = []
+	for node in (root_group, LOD_GROUP_NAME, scalp_mesh, proxy_mesh):
+		if node and cmds.objExists(node):
+			excluded.extend(cmds.ls(node, long=True) or [])
+	seen = set()
+	batches = []
+	for node in selected:
+		shapes = []
+		for shape in cmds.ls(node, dag=True, type=source_type, long=True, noIntermediate=True) or []:
+			if shape in seen or any(shape == p or shape.startswith(p + "|") for p in excluded):
+				continue
+			seen.add(shape)
+			shapes.append(shape)
+		if shapes:
+			batches.append((node, shapes))
+	if not batches:
+		kind = "多边形发片" if source_type == "mesh" else "开放 NURBS 曲线"
+		raise RuntimeError(f"请在 Zion 输出组外选择{kind}或其所在组。")
+	if not separate:
+		batches = [(template.name, [shape for _, shapes in batches for shape in shapes])]
+
+	taken = set(reserved_names)
+	taken.update(l["config"].name for l in list_scene_layers(root_group))
+	scalp_fn = _get_mesh_fn(scalp_mesh)[0] if scalp_mesh else None
+	results = []
+	created = []
+	root_existed = cmds.objExists(root_group)
+	cmds.undoInfo(openChunk=True, chunkName="ZionCreateEditableCards")
+	try:
+		root = _ensure_group(root_group)
+		for node, shapes in batches:
+			cfg = core.CardLayerConfig.from_dict(template.to_dict())
+			cfg.source_kind = "procedural"
+			base = template.name
+			if separate:
+				label = re.sub(r"[^a-zA-Z0-9_]+", "_", node.split("|")[-1]).strip("_")
+				base = "Hair_" + (label or "Group")
+			cfg.name = base
+			suffix = 2
+			while cfg.name in taken or cmds.objExists(cfg.name):
+				cfg.name = f"{base}_{suffix:02d}"
+				suffix += 1
+			taken.add(cfg.name)
+			layer = cmds.group(empty=True, name=cfg.name, parent=root)
+			created.append(layer)
+			group_name = f"{cfg.name}_Curves"
+			if source_type == "mesh":
+				strands = _mesh_guides(shapes, cfg, uv_slots, scalp_mesh)
+				group = save_strands_to_curve_group(strands, group_name, layer)
+			else:
+				group = cmds.group(empty=True, name=group_name, parent=layer)
+				for i, shape in enumerate(shapes):
+					_copy_open_guide(shape, group, f"{group_name}_crv_{i:04d}", scalp_fn)
+			bind_layer_message_links(layer, curves_grp=group)
+			mesh, stats = build_or_rebuild_layer(
+				cfg, uv_slots, scalp_mesh=scalp_mesh, proxy_mesh=proxy_mesh,
+				proxy_normal_blend=proxy_normal_blend, root_group=root_group,
+			)
+			cmds.setAttr(f"{group}.visibility", True)
+			results.append({"config": cfg, "mesh": mesh, "stats": stats, "curves_group": group})
+		return results
+	except Exception:
+		for layer in reversed(created):
+			if cmds.objExists(layer):
+				cmds.delete(layer)
+		if not root_existed and cmds.objExists(root_group) and not cmds.listRelatives(root_group, children=True):
+			cmds.delete(root_group)
+		raise
+	finally:
+		cmds.undoInfo(closeChunk=True)
+
+
+def _enrich_card_mesh_metahuman(
+	mesh_path,
+	layer_config,
+	scalp_mesh=None,
+	proxy_mesh=None,
+	proxy_normal_blend=0.85,
+	auto_fix_uv_root_top=False,
+	uv0_name="map1",
+	uv1_name="rootUV",
+	color_set_name="colorSet1",
+	source_kind="manual_mesh",
+):
+	"""对目标发片网格就地执行 Shell 识别、UV1(rootUV) 写入、RGBA 顶点色烘焙与头壳锁法线。"""
+	fn_mesh, _ = _get_mesh_fn(mesh_path)
+	n_verts = fn_mesh.numVertices
+	poly_counts_m, poly_connects_m = fn_mesh.getVertices()
+	enriched = _analyze_card_mesh(mesh_path, layer_config, scalp_mesh, uv0_name)
 
 	flipped_fixed = 0
 	if auto_fix_uv_root_top and enriched["inverted_v_shell_indices"]:
@@ -1175,6 +1478,9 @@ def ingest_external_card_meshes(
 		)
 		layer_config.source_kind = str(source_kind)
 		_set_json_attr(layer_grp, CONFIG_ATTR, layer_config.to_dict())
+		if root_group == ROOT_GROUP_NAME:
+			mark_layers_changed()
+			sync.notify_topology(layer_config.name)
 		return mesh_path, enriched["stats"]
 	finally:
 		for n in tmp_dups:
@@ -1243,7 +1549,7 @@ def list_scene_layers(root_group=ROOT_GROUP_NAME):
 # 4. 后处理与 HairGrabber 风格微调辅助
 # ---------------------------------------------------------------------------
 
-def apply_proxy_normal_transfer(target_meshes, proxy_mesh=None, scalp_mesh=None, blend_weight=0.85, lock_normals=True):
+def apply_proxy_normal_transfer(target_meshes, proxy_mesh=None, scalp_mesh=None, blend_weight=0.85, lock_normals=True, source_normals=None):
 	"""将代理头壳的平滑法线混合传递到发片网格并锁定法线。"""
 	for mesh in target_meshes or []:
 		if not cmds.objExists(mesh):
@@ -1255,18 +1561,20 @@ def apply_proxy_normal_transfer(target_meshes, proxy_mesh=None, scalp_mesh=None,
 		v_indices = om2.MIntArray(list(range(n_verts)))
 		fn_mesh.unlockVertexNormals(v_indices)
 
-		cur_normals = np.empty((n_verts, 3), dtype=np.float64)
-		for vid in range(n_verts):
-			vn = fn_mesh.getVertexNormal(vid, True, om2.MSpace.kWorld)
-			cur_normals[vid] = (vn.x, vn.y, vn.z)
+		cur_normals = source_normals
+		if cur_normals is None:
+			cur_normals = np.empty((n_verts, 3), dtype=np.float64)
+			for vid in range(n_verts):
+				vn = fn_mesh.getVertexNormal(vid, True, om2.MSpace.kWorld)
+				cur_normals[vid] = (vn.x, vn.y, vn.z)
 
 		proxy_normals = sample_proxy_normals_for_mesh(mesh, proxy_mesh=proxy_mesh, scalp_mesh=scalp_mesh)
 		final_normals = core.blend_proxy_normals(cur_normals, proxy_normals, blend_weight=blend_weight)
 
 		m_vec = om2.MVectorArray([om2.MVector(float(n[0]), float(n[1]), float(n[2])) for n in final_normals])
-		fn_mesh.setVertexNormals(m_vec, v_indices, om2.MSpace.kWorld)
 		if lock_normals:
 			fn_mesh.lockVertexNormals(v_indices)
+		fn_mesh.setVertexNormals(m_vec, v_indices, om2.MSpace.kWorld)
 		fn_mesh.updateSurface()
 
 
@@ -1456,7 +1764,7 @@ def select_source_curves_from_selection(show_curves_group=True):
 
 		if not curves_grp:
 			continue
-		crvs = cmds.listRelatives(curves_grp, children=True, fullPath=True) or []
+		crvs = ordered_layer_guides(curves_grp, obj)
 		if not crvs:
 			continue
 
@@ -1568,8 +1876,7 @@ def _remap_faces_uv_to_slot(fn_mesh, face_indices, slot, uv0_name="map1", flip_u
 		nv = (v_list[k] - old_vmin) / dv
 		if flip_u:
 			nu = 1.0 - nu
-		u_list[k] = float(slot.u_min + nu * (slot.u_max - slot.u_min))
-		v_list[k] = float(slot.v_min + nv * (slot.v_max - slot.v_min))
+		u_list[k], v_list[k] = slot.map_uv(nu, nv)
 
 	fn_mesh.setUVs(om2.MFloatArray(u_list), om2.MFloatArray(v_list), uv0_name)
 	fn_mesh.updateSurface()
@@ -1620,7 +1927,9 @@ def randomize_cards_uv_slots(
 		valid_allowed = list(range(len(uv_slots)))
 
 	rng = np.random.default_rng(int(seed) if seed is not None else None)
+	sync.flush_pending()
 	total_cards_updated = 0
+	layers = {l["mesh"]: l for l in list_scene_layers() if l.get("mesh") and not l["preserve_mesh"]}
 
 	for mesh_name in target_meshes or []:
 		if not cmds.objExists(mesh_name):
@@ -1630,6 +1939,29 @@ def randomize_cards_uv_slots(
 			continue
 
 		meta = _get_card_meta(mesh_name) or {}
+		layer = layers.get(cmds.ls(mesh_name, long=True)[0])
+		if layer and meta.get("card_slot_indices"):
+			group = _get_layer_curves_group(layer["group"])
+			guides = ordered_layer_guides(group, mesh_name)
+			if len(guides or []) != len(meta["card_slot_indices"]):
+				raise RuntimeError("卡片数量与引导线不一致，请先修复图层。")
+			overrides = [get_curve_card_override(g) for g in guides]
+			dirty = [i for i, ov in enumerate(overrides) if not ov["frozen"]]
+			assigned = core.randomize_card_uv_assignments(
+				[meta["card_slot_indices"][i] for i in dirty], valid_allowed,
+				preserve_density=preserve_density, seed=int(rng.integers(0, 2**31 - 1)))
+			for idx, slot in zip(dirty, assigned):
+				ov = overrides[idx]
+				ov.update(uv_slot_index=int(slot), flip_u=bool(rng.random() < flip_u_prob))
+				set_curve_card_override(guides[idx], ov)
+			cfg = layer["config"]
+			updated = update_cards_inplace(
+				cfg.name, dirty, cfg, uv_slots, update_uv0=True, uv_only=True, layer_record=layer, guides=guides)
+			if updated:
+				total_cards_updated += updated
+				if not sync.is_paused():
+					sync.acknowledge(cfg.name, dirty)
+			continue
 		face_groups = _iter_card_face_groups(meta, fn_mesh.numPolygons)
 		if not face_groups:
 			continue
@@ -1648,7 +1980,7 @@ def randomize_cards_uv_slots(
 		card_uv_sets = []
 		current_slots = []
 		slot_centers = [
-			(0.5 * (sl.u_min + sl.u_max), 0.5 * (sl.v_min + sl.v_max))
+			sl.map_uv(.5, .5)
 			for sl in uv_slots
 		]
 		for fg in face_groups:
@@ -1693,8 +2025,7 @@ def randomize_cards_uv_slots(
 				nv = (v_list[k] - old_vmin) / dv
 				if flip_u:
 					nu = 1.0 - nu
-				u_list[k] = float(slot.u_min + nu * (slot.u_max - slot.u_min))
-				v_list[k] = float(slot.v_min + nv * (slot.v_max - slot.v_min))
+				u_list[k], v_list[k] = slot.map_uv(nu, nv)
 			total_cards_updated += 1
 
 		fn_mesh.setUVs(om2.MFloatArray(u_list), om2.MFloatArray(v_list), uv0_name)
@@ -1721,6 +2052,7 @@ def generate_lod_meshes(
 	preserve_external_lod0=True,
 ):
 	"""基于当前场景发片层一键生成 LOD0 / LOD1 / LOD2 合并网格（LOD0 可直通保留外部精修原模）。"""
+	sync.flush_pending()
 	layers = list_scene_layers(root_group)
 	if not layers:
 		raise RuntimeError("当前场景中没有可生成 LOD 的发片层。")
@@ -1748,13 +2080,13 @@ def generate_lod_meshes(
 				per_lod_meshes.append(dup)
 				continue
 
-			sub = cmds.listRelatives(src_layer["group"], children=True, fullPath=True) or []
-			crv_grp = next((s for s in sub if s.rsplit("|", 1)[-1].endswith("_Curves")), None)
+			crv_grp = _get_layer_curves_group(src_layer["group"])
 			if not crv_grp:
 				continue
-			strands = extract_strands_from_nurbs_curves([crv_grp], sample_points=max(16, cfg.length_segments * 3))
+			guides = ordered_layer_guides(crv_grp, src_layer["mesh"])
+			strands = _sample_layer_guides(guides, max(16, cfg.length_segments * 3))
 			adj, sn, ruv, vuv = sample_scalp_for_strands(scalp_mesh, strands, uv1_mode=cfg.uv1_mode, root_embed_cm=cfg.root_embed_cm)
-			cdata = core.build_cards_mesh_data(adj, cfg, uv_slots or [], scalp_normals_per_strand=sn, root_uvs_per_strand=ruv, vertex_scalp_uvs_per_strand=vuv)
+			cdata = core.build_cards_mesh_data(adj, cfg, uv_slots or [], scalp_normals_per_strand=sn, root_uvs_per_strand=ruv, vertex_scalp_uvs_per_strand=vuv, project_root=_root_projector(scalp_mesh, cfg))
 			m_path = create_or_replace_card_mesh(cdata, f"__tmp_{lod_name}_{cfg.name}", parent=lod_root, lock_normals=True)
 			if m_path:
 				per_lod_meshes.append(m_path)
@@ -1880,7 +2212,7 @@ def collect_maya_mesh_metrics(target_meshes, uv0_name="map1", uv1_name="rootUV")
 		t_node = om2.MFnDagNode(dag.transform()).fullPathName()
 		tr = cmds.xform(t_node, q=True, translation=True)
 		rt = cmds.xform(t_node, q=True, rotation=True)
-		sc = cmds.xform(t_node, q=True, scale=True)
+		sc = cmds.xform(t_node, q=True, scale=True, relative=True)
 		if any(abs(v) > 1e-4 for v in tr + rt) or any(abs(v - 1.0) > 1e-4 for v in sc):
 			unfrozen += 1
 
@@ -1933,6 +2265,7 @@ def export_ue5_fbx(target_meshes, out_fbx_path, export_mode="both", z_up=True, l
 	- groom_cards: 导出干净合并的单片 FBX，用于直接导入 UE5 Groom Asset -> Cards 面板
 	- both: 一键同时输出 *_Mesh.fbx 与 *_GroomCards.fbx
 	"""
+	sync.flush_pending()
 	if not cmds.pluginInfo("fbxmaya", q=True, loaded=True):
 		cmds.loadPlugin("fbxmaya", quiet=True)
 
@@ -2012,7 +2345,7 @@ def export_ue5_fbx(target_meshes, out_fbx_path, export_mode="both", z_up=True, l
 
 
 # ---------------------------------------------------------------------------
-# 6. Phase 2: 单卡覆写解析、局部顶点切片 60fps 热更新、CV 实时联动与高频曲线精修
+# 6. Phase 2: 单卡覆写解析、局部顶点更新、CV 实时联动与高频曲线精修
 # ---------------------------------------------------------------------------
 
 def _get_layer_curves_group(layer_group):
@@ -2025,13 +2358,38 @@ def _get_layer_curves_group(layer_group):
 	return next((s for s in sub if s.rsplit("|", 1)[-1].endswith("_Curves")), None)
 
 
+def ordered_guide_nodes(curves_group, mesh=None, rebuilding=False):
+	"""以首次建片的 UUID 顺序匹配卡号。只有显式重建才接受新增或移除的曲线。"""
+	if not curves_group or not cmds.objExists(curves_group):
+		return []
+	group = om2.MFnDagNode(_get_dag_path(curves_group))
+	nodes = [group.child(i) for i in range(group.childCount())]
+	guide_ids = (_get_card_meta(mesh) or {}).get("guide_ids") if mesh else None
+	if not guide_ids:
+		return nodes
+	by_id = {om2.MFnDagNode(node).uuid().asString(): node for node in nodes}
+	if not rebuilding and (len(guide_ids) != len(nodes) or any(uid not in by_id for uid in guide_ids)):
+		return []
+	ordered = [by_id.pop(uid) for uid in guide_ids if uid in by_id]
+	ordered.extend(by_id.values())
+	return ordered
+
+
+def ordered_layer_guides(curves_group, mesh=None, rebuilding=False):
+	if mesh and not rebuilding:
+		paths = sync.cached_guides(curves_group, mesh)
+		if paths is not None:
+			return paths
+	return [om2.MFnDagNode(node).fullPathName() for node in ordered_guide_nodes(curves_group, mesh, rebuilding)]
+
+
 def resolve_selected_cards_and_curves(nodes=None, root_group=ROOT_GROUP_NAME):
 	"""
 	统一解析当前选中对象（支持源曲线、曲线 CV、发片面 .f、发片顶点 .vtx 或发片整模）对应的图层与精确单卡索引。
 	返回: list[dict]，每项包含 {"layer", "curves_grp", "all_curves", "card_indices", "curves"}，
 	且 card_indices 严格保留用户在 Maya 中的选择顺序（便于顺序链式 Fill 插值）。
 	"""
-	raw_sel = list(nodes) if nodes is not None else (cmds.ls(selection=True, flatten=True, long=True) or [])
+	raw_sel = (cmds.ls(nodes, flatten=True, long=True) if nodes is not None else cmds.ls(selection=True, flatten=True, long=True)) or []
 	if not raw_sel:
 		return []
 
@@ -2045,7 +2403,7 @@ def resolve_selected_cards_and_curves(nodes=None, root_group=ROOT_GROUP_NAME):
 	mesh_to_layer = {}
 	for l_idx, linfo in enumerate(scene_layers):
 		cgrp = _get_layer_curves_group(linfo["group"])
-		all_crvs = cmds.listRelatives(cgrp, children=True, fullPath=True) or [] if cgrp else []
+		all_crvs = ordered_layer_guides(cgrp, linfo.get("mesh"))
 		layer_data.append({
 			"layer": linfo,
 			"curves_grp": cgrp,
@@ -2055,8 +2413,6 @@ def resolve_selected_cards_and_curves(nodes=None, root_group=ROOT_GROUP_NAME):
 		})
 		for c_idx, cp in enumerate(all_crvs):
 			curve_to_ref[cp] = (l_idx, c_idx)
-			for sh in (cmds.listRelatives(cp, shapes=True, type="nurbsCurve", fullPath=True) or []):
-				curve_to_ref[sh] = (l_idx, c_idx)
 		m = linfo.get("mesh")
 		if m and cmds.objExists(m):
 			mesh_to_layer[m] = l_idx
@@ -2073,12 +2429,31 @@ def resolve_selected_cards_and_curves(nodes=None, root_group=ROOT_GROUP_NAME):
 			entry["seen_indices"].add(c_idx)
 			entry["ordered_indices"].append(c_idx)
 
+	# 按选中的路径查找父变换，避免对每根引导线逐一执行 listRelatives。
+	def _curve_ref(path):
+		return curve_to_ref.get(path) or curve_to_ref.get(path.rsplit("|", 1)[0])
+
+	lookups = {}
+	def _component_index(l_idx, kind, component):
+		key = (l_idx, kind)
+		if key not in lookups:
+			meta = _get_card_meta(layer_data[l_idx]["layer"]["mesh"]) or {}
+			lists = meta.get("card_" + kind + "_lists")
+			if lists:
+				lookups[key] = (None, {item: i for i, group in enumerate(lists) for item in group})
+			else:
+				lookups[key] = (meta.get("card_" + kind + "_ranges") or [], None)
+		ranges, direct = lookups[key]
+		if direct is not None:
+			return direct.get(component, -1)
+		index = bisect_right(ranges, [component, float("inf")]) - 1
+		return index if index >= 0 and component < ranges[index][1] else -1
+
 	for item in raw_sel:
 		# 1. 曲线 CV 组件 (.cv[...])
 		if ".cv[" in item:
 			base = item.split(".cv[", 1)[0]
-			base_l = (cmds.ls(base, long=True) or [base])[0]
-			ref = curve_to_ref.get(base_l)
+			ref = _curve_ref(base)
 			if ref:
 				_record(*ref)
 			continue
@@ -2088,28 +2463,17 @@ def resolve_selected_cards_and_curves(nodes=None, root_group=ROOT_GROUP_NAME):
 			is_face = ".f[" in item
 			base, idx_str = item.split(".f[" if is_face else ".vtx[", 1)
 			comp_idx = int(idx_str.rstrip("]"))
-			base_l = (cmds.ls(base, long=True) or [base])[0]
-			l_idx = mesh_to_layer.get(base_l)
+			l_idx = mesh_to_layer.get(base)
 			if l_idx is None:
 				continue
-			m = layer_data[l_idx]["layer"]["mesh"]
-			meta = _get_card_meta(m)
-			if not meta:
-				continue
-			groups = (
-				_iter_card_face_groups(meta, len(layer_data[l_idx]["all_curves"]))
-				if is_face else _iter_card_vertex_groups(meta, len(layer_data[l_idx]["all_curves"]))
-			)
-			for c_idx, grp in enumerate(groups):
-				if comp_idx in grp:
-					_record(l_idx, c_idx)
-					break
+			_record(l_idx, _component_index(l_idx, "face" if is_face else "vertex", comp_idx))
 			continue
 
 		# 3. 完整对象（曲线或发片网格）
-		long_n = (cmds.ls(item, long=True) or [item])[0]
-		if long_n in curve_to_ref:
-			_record(*curve_to_ref[long_n])
+		long_n = item
+		ref = _curve_ref(long_n)
+		if ref:
+			_record(*ref)
 			continue
 		if long_n in mesh_to_layer:
 			l_idx = mesh_to_layer[long_n]
@@ -2129,6 +2493,110 @@ def resolve_selected_cards_and_curves(nodes=None, root_group=ROOT_GROUP_NAME):
 	return out
 
 
+def _sample_layer_guides(curves, sample_points):
+	"""原生图层每条引导线对应一张卡。遇到无效曲线整批取消，不能错移卡号。"""
+	count = max(2, int(sample_points))
+	strands = []
+	for path in curves:
+		try:
+			dag = _get_dag_path(path)
+			transform = om2.MFnDagNode(dag)
+			override = None
+			if transform.hasAttribute(CARD_OVERRIDE_ATTR):
+				raw = transform.findPlug(CARD_OVERRIDE_ATTR, False).asString()
+				if raw:
+					try:
+						override = json.loads(raw)
+					except ValueError:
+						pass
+			for index in range(transform.childCount()):
+				child = transform.child(index)
+				if child.hasFn(om2.MFn.kNurbsCurve) and not om2.MFnDagNode(child).isIntermediateObject:
+					dag.push(child)
+					break
+			else:
+				return []
+			curve = om2.MFnNurbsCurve(dag)
+			lo, hi = curve.knotDomain
+			step = (hi - lo) / (count - 1)
+			get_point = curve.getPointAtParam
+			points = [get_point(lo + i * step, om2.MSpace.kWorld) for i in range(count - 1)]
+			points.append(get_point(hi, om2.MSpace.kWorld))
+			xyz = np.asarray([(p.x, p.y, p.z) for p in points], dtype=np.float64)
+			source = {}
+			if transform.hasAttribute("zionStrandData"):
+				source = json.loads(transform.findPlug("zionStrandData", False).asString() or "{}")
+			strands.append(core.StrandInput(points=xyz, overrides=override,
+				root_uv=source.get("root_uv"), width_hint=source.get("width_hint")))
+		except (RuntimeError, TypeError):
+			return []
+	return strands
+
+
+# 平滑网格上每个顶点仅对应一个法线，但 Maya 以面角的遍历顺序分配法线 ID。
+_NORMAL_MAPS = {}
+
+
+def _vertex_normal_ids(fn, dag):
+	if fn.numNormals != fn.numVertices:
+		return None
+	handle = om2.MObjectHandle(dag.node())
+	key = (handle.hashCode(), fn.numVertices, fn.numPolygons)
+	entry = _NORMAL_MAPS.get(key)
+	if entry and entry[0].isValid() and entry[0].object() == dag.node():
+		return entry[1]
+	verts = np.asarray(fn.getVertices()[1], dtype=np.int32)
+	ids = np.asarray(fn.getNormalIds()[1], dtype=np.int32)
+	if len(verts) != len(ids):
+		return None
+	mapping = np.full(fn.numVertices, -1, dtype=np.int32)
+	mapping[verts] = ids
+	if (mapping < 0).any() or not np.array_equal(mapping[verts], ids):
+		return None
+	if len(_NORMAL_MAPS) >= 8:
+		_NORMAL_MAPS.pop(next(iter(_NORMAL_MAPS)))
+	_NORMAL_MAPS[key] = (handle, mapping.tolist())
+	return _NORMAL_MAPS[key][1]
+
+
+def _set_card_normals(fn, dag, vids, normals, identity):
+	# 直接写回锁定法线的值，避免每帧在全层重算平滑组。
+	mapping = _vertex_normal_ids(fn, dag) if identity else None
+	if mapping and all(fn.isNormalLocked(mapping[i]) for i in vids):
+		values = fn.getNormals()
+		for i, normal in zip(vids, normals.tolist()):
+			values[mapping[i]] = om2.MFloatVector(*normal)
+		fn.setNormals(values)
+	else:
+		# 非单位变换、分裂法线或用户修改锁定状态的网格走兼容路径。
+		_NORMAL_MAPS.clear()
+		indices = om2.MIntArray(vids)
+		fn.lockVertexNormals(indices)
+		fn.setVertexNormals(om2.MVectorArray(normals.tolist()), indices, om2.MSpace.kWorld)
+
+
+def _set_card_uvs(fn, uv_set, vids, values):
+	u, v = fn.getUVs(uv_set)
+	if len(u) != fn.numVertices:
+		return
+	changed = False
+	for idx, (x, y) in zip(vids, values.astype(np.float32, copy=False).tolist()):
+		if u[idx] != x or v[idx] != y:
+			u[idx] = x
+			v[idx] = y
+			changed = True
+	if changed:
+		fn.setUVs(u, v, uv_set)
+
+
+def _lookup_card_layer(layer_name, root_group):
+	# 只读目标层。重命名过的组通过配置查找。
+	group = "|" + root_group.strip("|") + "|" + layer_name
+	if cmds.objExists(group) and (_get_json_attr(group, CONFIG_ATTR) or {}).get("name") == layer_name:
+		return {"group": group, "mesh": _resolve_layer_cards_mesh(group)}
+	return next((layer for layer in list_scene_layers(root_group) if layer["config"].name == layer_name), None)
+
+
 def update_cards_inplace(
 	layer_name,
 	card_indices,
@@ -2140,145 +2608,118 @@ def update_cards_inplace(
 	update_uv0=True,
 	root_group=ROOT_GROUP_NAME,
 	uv0_name="map1",
+	uv_only=False,
+	layer_record=None,
+	guides=None,
 ):
-	"""
-	局部顶点切片热更新（无需删除重建网格，单卡更新 < 2ms）：
-	仅重新求值受影响的 card_indices 对应曲线的顶点、法线与 UV0，并原地写回合并后的 MFnMesh。
-	"""
-	indices = sorted(set(int(i) for i in (card_indices or [])))
+	"""按原始卡号批量求值，保持原分段及 Maya 网格拓扑。可复用场景服务的图层和引导线索引。"""
+	indices = sorted(set(int(i) for i in card_indices)) if card_indices is not None else []
 	if not indices:
 		return 0
-
-	layers = list_scene_layers(root_group)
-	target = next((l for l in layers if l["config"].name == layer_name), None)
+	target = layer_record or _lookup_card_layer(layer_name, root_group)
 	if not target or not target.get("mesh") or not cmds.objExists(target["mesh"]):
 		return 0
-
 	mesh_path = target["mesh"]
 	meta = _get_card_meta(mesh_path) or {}
-	if meta.get("preserve_mesh") or not meta.get("card_vertex_ranges"):
+	ranges = meta.get("card_vertex_ranges")
+	if meta.get("preserve_mesh") or not ranges:
 		return 0
-
-	curves_grp = _get_layer_curves_group(target["group"])
-	all_curves = cmds.listRelatives(curves_grp, children=True, fullPath=True) or [] if curves_grp else []
-	v_ranges = meta["card_vertex_ranges"]
-	if not all_curves or len(all_curves) != len(v_ranges):
+	indices = [i for i in indices if 0 <= i < len(ranges)]
+	if not indices:
 		return 0
+	if guides is not None:
+		if len(guides) != len(ranges):
+			return 0
+		paths = [guides[i] for i in indices]
+	else:
+		curves_grp = _get_layer_curves_group(target["group"])
+		if not curves_grp:
+			return 0
+		group = om2.MFnDagNode(_get_dag_path(curves_grp))
+		if group.childCount() != len(ranges):
+			return 0
+		guide_ids = meta.get("guide_ids")
+		paths = []
+		for i in indices:
+			child = om2.MFnDagNode(group.child(i))
+			if guide_ids and (len(guide_ids) != len(ranges) or child.uuid().asString() != guide_ids[i]):
+				ordered = ordered_layer_guides(curves_grp, mesh_path)
+				if len(ordered) != len(ranges):
+					return 0
+				paths = [ordered[j] for j in indices]
+				break
+			paths.append(child.fullPathName())
 
-	valid_indices = [i for i in indices if 0 <= i < len(all_curves)]
-	if not valid_indices:
+	strands = _sample_layer_guides(paths, max(16, layer_config.length_segments * 3))
+	if len(strands) != len(indices):
 		return 0
-
-	sel_curves = [all_curves[i] for i in valid_indices]
-	strands = extract_strands_from_nurbs_curves(sel_curves, sample_points=max(16, layer_config.length_segments * 3))
-	if len(strands) != len(valid_indices):
-		return 0
-
-	adj_strands, scalp_normals, root_uvs, vert_scalp_uvs = sample_scalp_for_strands(
-		scalp_mesh,
-		strands,
-		uv1_mode=layer_config.uv1_mode,
-		root_embed_cm=layer_config.root_embed_cm,
+	adjusted, sn, roots, vertex_uvs = sample_scalp_for_strands(
+		scalp_mesh, strands, uv1_mode=layer_config.uv1_mode, root_embed_cm=layer_config.root_embed_cm,
 	)
-
-	fn_mesh, _ = _get_mesh_fn(mesh_path)
-	n_verts = fn_mesh.numVertices
-	pts = fn_mesh.getPoints(om2.MSpace.kWorld)
-
-	can_update_uv0 = False
-	u_list = None
-	v_list = None
-	if update_uv0 and uv0_name in list(fn_mesh.getUVSetNames() or []):
-		u_arr, v_arr = fn_mesh.getUVs(uv0_name)
-		if len(u_arr) == n_verts:
-			u_list = list(u_arr)
-			v_list = list(v_arr)
-			can_update_uv0 = True
-
-	# 准备代理法线采样器（若启用）
-	fn_proxy = None
-	dome_center = None
-	blend_w = max(0.0, min(1.0, float(proxy_normal_blend)))
-	if blend_w > 1e-4:
-		if proxy_mesh and cmds.objExists(proxy_mesh):
-			fn_proxy, _ = _get_mesh_fn(proxy_mesh)
-		else:
-			bb_target = scalp_mesh if (scalp_mesh and cmds.objExists(scalp_mesh)) else mesh_path
-			bb = cmds.exactWorldBoundingBox(bb_target)
-			dome_center = np.array([
-				0.5 * (bb[0] + bb[3]),
-				bb[1] + 0.45 * (bb[4] - bb[1]),
-				0.5 * (bb[2] + bb[5]),
-			], dtype=np.float64)
-
-	dirty_vids = []
-	dirty_normals = []
-	slot_indices_meta = list(meta.get("card_slot_indices") or [0] * len(v_ranges))
-	segs_meta = list(meta.get("card_length_segments") or [])
-	updated_cards = 0
-
-	for local_i, c_idx in enumerate(valid_indices):
-		v_start, v_end = v_ranges[c_idx]
-		sn = scalp_normals[local_i] if (scalp_normals is not None and local_i < len(scalp_normals)) else None
-		ruv = root_uvs[local_i] if (root_uvs is not None and local_i < len(root_uvs)) else None
-		vuv = vert_scalp_uvs[local_i] if (vert_scalp_uvs is not None and local_i < len(vert_scalp_uvs)) else None
-		fixed_segs = int(segs_meta[c_idx]) if c_idx < len(segs_meta) else None
-
-		card = core.build_single_card_geometry(
-			adj_strands[local_i],
-			c_idx,
-			layer_config,
-			uv_slots,
-			scalp_normals=sn,
-			root_uv=ruv,
-			vertex_scalp_uvs=vuv,
-			fixed_length_segments=fixed_segs,
-		)
-		if len(card["vertices"]) != (v_end - v_start):
-			continue
-
-		c_verts = card["vertices"]
-		c_norms = card["normals"]
-		if blend_w > 1e-4:
-			p_norms = np.empty_like(c_norms)
-			if fn_proxy is not None:
-				for k, vpos in enumerate(c_verts):
-					pn, _ = fn_proxy.getClosestNormal(om2.MPoint(float(vpos[0]), float(vpos[1]), float(vpos[2])), om2.MSpace.kWorld)
-					p_norms[k] = (pn.x, pn.y, pn.z)
-			else:
-				p_norms = core._normalize_rows(c_verts - dome_center[None, :])
-			c_norms = core.blend_proxy_normals(c_norms, p_norms, blend_weight=blend_w)
-
-		for k in range(v_end - v_start):
-			vid = v_start + k
-			vpos = c_verts[k]
-			pts[vid] = om2.MPoint(float(vpos[0]), float(vpos[1]), float(vpos[2]))
-			dirty_vids.append(vid)
-			vn = c_norms[k]
-			dirty_normals.append(om2.MVector(float(vn[0]), float(vn[1]), float(vn[2])))
-			if can_update_uv0:
-				u_list[vid] = float(card["uv0"][k, 0])
-				v_list[vid] = float(card["uv0"][k, 1])
-
-		if c_idx < len(slot_indices_meta):
-			slot_indices_meta[c_idx] = int(card["slot_index"])
-		updated_cards += 1
-
-	if updated_cards == 0:
+	segments = meta.get("card_length_segments") or []
+	batch = core.build_cards_mesh_data(
+		adjusted, layer_config, uv_slots, scalp_normals_per_strand=sn,
+		root_uvs_per_strand=roots, vertex_scalp_uvs_per_strand=vertex_uvs,
+		project_root=_root_projector(scalp_mesh, layer_config), card_indices=indices,
+		fixed_length_segments=[segments[i] if i < len(segments) else None for i in indices],
+	)
+	fn, dag = _get_mesh_fn(mesh_path)
+	if fn.numVertices != ranges[-1][1] or len(batch.card_vertex_ranges) != len(indices):
 		return 0
+	vids = []
+	for i, (start, end) in zip(indices, batch.card_vertex_ranges):
+		first, last = ranges[i]
+		if first < 0 or last > fn.numVertices or last - first != end - start:
+			return 0
+		vids.extend(range(first, last))
 
-	fn_mesh.setPoints(pts, om2.MSpace.kWorld)
-	m_vids = om2.MIntArray(dirty_vids)
-	fn_mesh.unlockVertexNormals(m_vids)
-	fn_mesh.setVertexNormals(om2.MVectorArray(dirty_normals), m_vids, om2.MSpace.kWorld)
-	fn_mesh.lockVertexNormals(m_vids)
-	if can_update_uv0:
-		fn_mesh.setUVs(om2.MFloatArray(u_list), om2.MFloatArray(v_list), uv0_name)
-	fn_mesh.updateSurface()
+	sets = fn.getUVSetNames()
+	if not uv_only:
+		normals = batch.normals
+		weight = max(0.0, min(1.0, float(proxy_normal_blend)))
+		if weight > 1e-4:
+			if proxy_mesh and cmds.objExists(proxy_mesh):
+				proxy, _ = _get_mesh_fn(proxy_mesh)
+				proxy_normals = _sample_surface_normals(proxy, (om2.MPoint(*p) for p in batch.vertices.tolist()))
+			else:
+				bb = cmds.exactWorldBoundingBox(scalp_mesh if scalp_mesh and cmds.objExists(scalp_mesh) else mesh_path)
+				center = np.array([(bb[0] + bb[3]) * .5, bb[1] + (bb[4] - bb[1]) * .45, (bb[2] + bb[5]) * .5])
+				proxy_normals = core._normalize_rows(batch.vertices - center)
+			normals = core.blend_proxy_normals(normals, proxy_normals, blend_weight=weight)
+		identity = dag.inclusiveMatrix().isEquivalent(om2.MMatrix(), 1.e-10)
+		space = om2.MSpace.kObject if identity else om2.MSpace.kWorld
+		write_start = perf_counter()
+		points = fn.getPoints(space)
+		for i, point in zip(vids, batch.vertices.tolist()):
+			points[i] = om2.MPoint(*point)
+		fn.setPoints(points, space)
+		_set_card_normals(fn, dag, vids, normals, identity)
+		if layer_record is not None:
+			sync.record_mesh_write(layer_name, perf_counter() - write_start)
+		if scalp_mesh and "rootUV" in sets:
+			_set_card_uvs(fn, "rootUV", vids, batch.uv1)
 
-	meta["card_slot_indices"] = slot_indices_meta
-	_set_card_meta(mesh_path, meta)
-	return updated_cards
+	if update_uv0 and uv0_name in sets:
+		_set_card_uvs(fn, uv0_name, vids, batch.uv0)
+	fn.updateSurface()
+
+	previous = meta.get("card_slot_indices") or []
+	if any(i >= len(previous) or previous[i] != slot for i, slot in zip(indices, batch.card_slot_indices)):
+		slots = list(previous) + [0] * (len(ranges) - len(previous))
+		for i, slot in zip(indices, batch.card_slot_indices):
+			slots[i] = int(slot)
+		meta["card_slot_indices"] = slots
+		# 派生数据不产生额外撤销步骤。兼容旧场景中元数据挂在 shape 上的情况。
+		for node in (_get_dag_path(mesh_path).node(), dag.node()):
+			dep = om2.MFnDependencyNode(node)
+			if dep.hasAttribute(CARD_META_ATTR):
+				dep.findPlug(CARD_META_ATTR, False).setString(json.dumps(meta, ensure_ascii=False))
+				break
+	if root_group == ROOT_GROUP_NAME:
+		mark_layers_changed()
+		if not uv_only:
+			sync.acknowledge(layer_name, indices)
+	return len(indices)
 
 
 def apply_override_to_selected_cards(
@@ -2290,13 +2731,15 @@ def apply_override_to_selected_cards(
 	nodes=None,
 	root_group=ROOT_GROUP_NAME,
 ):
-	"""将单卡覆写增量补丁写入选中曲线，并立即触发局部顶点切片 60fps 热更新。"""
+	"""将单卡覆写增量补丁写入选中曲线，并立即触发局部顶点更新。"""
 	resolved = resolve_selected_cards_and_curves(nodes=nodes, root_group=root_group)
 	if not resolved:
 		raise RuntimeError("请先在场景中选中发片层的源曲线或发片局部面。")
 
 	total_updated = 0
 	for batch in resolved:
+		if batch["layer"]["preserve_mesh"]:
+			continue
 		cfg = batch["layer"]["config"]
 		dirty = []
 		for c_idx, crv in zip(batch["card_indices"], batch["curves"]):
@@ -2356,7 +2799,7 @@ def orient_selected_cards_to_scalp_normal(
 			cur_ov = get_curve_card_override(crv)
 			if cur_ov.get("frozen"):
 				continue
-			base_tw = core.get_card_base_twist_deg(cfg, c_idx)
+			base_tw = core.get_card_base_twist_deg(cfg, c_idx if cur_ov["random_index"] is None else cur_ov["random_index"])
 			opt_tw = core.compute_optimal_scalp_twist_offset(
 				adj_strands[local_i].points,
 				scalp_normals[local_i],
@@ -2576,9 +3019,14 @@ def modify_selected_curves_shape(
 	cmds.undoInfo(openChunk=True)
 	try:
 		for batch in resolved:
+			if batch["layer"]["preserve_mesh"]:
+				continue
 			cfg = batch["layer"]["config"]
 			dirty = []
 			for c_idx, crv in zip(batch["card_indices"], batch["curves"]):
+				ov = get_curve_card_override(crv)
+				if ov["frozen"] or (ov["lock_root"] and action == "fix_root_to_scalp"):
+					continue
 				dag = _get_dag_path(crv)
 				if dag.node().hasFn(om2.MFn.kTransform):
 					dag.extendToShape()
@@ -2621,6 +3069,8 @@ def modify_selected_curves_shape(
 						pin_root=(pin_root_count > 0),
 					)
 
+				if ov["lock_root"]:
+					new_pts[0] = pts[0]
 				new_cvs = om2.MPointArray([om2.MPoint(float(p[0]), float(p[1]), float(p[2])) for p in new_pts])
 				fn_crv.setCVPositions(new_cvs, om2.MSpace.kWorld)
 				fn_crv.updateCurve()
@@ -2747,28 +3197,21 @@ class LiveCurveSyncController:
 		except Exception:
 			pass
 
-		all_curves = cmds.listRelatives(curves_grp, children=True, fullPath=True) or []
+		all_curves, targets = sync.guide_watch_targets(curves_grp, target["mesh"])
 		if not all_curves:
 			return 0
 
 		self._layer_name = layer_name
 		self._dirty_indices.clear()
-
-		for c_idx, crv_t in enumerate(all_curves):
-			if not cmds.objExists(crv_t):
-				continue
-			shapes = cmds.listRelatives(crv_t, shapes=True, type="nurbsCurve", fullPath=True) or []
-			watch_nodes = [crv_t] + shapes
-			for wn in watch_nodes:
-				try:
-					mobj = _get_dag_path(wn).node()
-					cid = om2.MNodeMessage.addAttributeChangedCallback(
-						mobj,
-						self._make_attr_cb(c_idx),
-					)
-					self._callback_ids.append(cid)
-				except Exception:
-					continue
+		for fn, indices in targets:
+			nodes = [fn.object()]
+			for i in range(fn.childCount()):
+				shape = fn.child(i)
+				if shape.hasFn(om2.MFn.kNurbsCurve) and not om2.MFnDagNode(shape).isIntermediateObject:
+					nodes.append(shape)
+			for node in nodes:
+				callback = om2.MNodeMessage.addAttributeChangedCallback(node, self._make_attr_cb(indices))
+				self._callback_ids.append(callback)
 
 		# 场景新建/切换时自动释放回调，防止悬空引用
 		for msg_id in (om2.MSceneMessage.kBeforeNew, om2.MSceneMessage.kBeforeOpen):
@@ -2781,7 +3224,7 @@ class LiveCurveSyncController:
 		self._active = bool(self._callback_ids)
 		return len(all_curves)
 
-	def _make_attr_cb(self, card_idx):
+	def _make_attr_cb(self, indices):
 		def _cb(msg, plug, other_plug, client_data):
 			if self._flushing or not self._active:
 				return
@@ -2792,7 +3235,7 @@ class LiveCurveSyncController:
 			except Exception:
 				return
 			if any(k in pname for k in ("controlPoints", "xValue", "yValue", "zValue", "translate", "rotate", "scale", "zionCardOverride")):
-				self._dirty_indices.add(card_idx)
+				self._dirty_indices.update(indices)
 				if callable(self._flush_callback):
 					self._flush_callback()
 		return _cb
@@ -2986,6 +3429,38 @@ _LAYER_COLOR_PALETTE = {
 	"Top": (0.30, 0.62, 0.92),
 	"Flyaway": (0.94, 0.72, 0.24),
 }
+
+
+def set_guide_color(layer_name, color=None):
+	"""通过曲线组的显示覆盖设置整层颜色。重置时恢复首次修改前的覆盖值。"""
+	layer = _lookup_card_layer(layer_name, ROOT_GROUP_NAME)
+	group = _get_layer_curves_group(layer["group"]) if layer else None
+	if not group:
+		raise RuntimeError("当前层没有可用的引导线组。")
+	if color is not None:
+		color = [float(x) for x in color]
+		if len(color) != 3 or not all(0. <= x <= 1. for x in color):
+			raise ValueError("引导线颜色需要三个 0 到 1 之间的值。")
+	original = _get_json_attr(group, "zionGuideColorOriginal")
+	cmds.undoInfo(openChunk=True, chunkName="ZionGuideColor")
+	try:
+		if color is not None:
+			if not original:
+				original = [cmds.getAttr(group + ".overrideEnabled"), cmds.getAttr(group + ".overrideRGBColors"),
+					cmds.getAttr(group + ".overrideColorRGB")[0]]
+				_set_json_attr(group, "zionGuideColorOriginal", original)
+			values = True, True, color
+		elif original:
+			values = original
+			_set_json_attr(group, "zionGuideColorOriginal", None)
+		else:
+			return
+		cmds.setAttr(group + ".overrideColorRGB", *values[2])
+		cmds.setAttr(group + ".overrideRGBColors", values[1])
+		cmds.setAttr(group + ".overrideEnabled", values[0])
+		_set_json_attr(layer["group"], "zionGuideColor", color)
+	finally:
+		cmds.undoInfo(closeChunk=True)
 
 
 def set_layer_display_state(

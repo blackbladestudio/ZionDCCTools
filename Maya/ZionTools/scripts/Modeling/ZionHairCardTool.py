@@ -4,15 +4,16 @@
 Zion 插片毛发管线工具（Maya 2022–2027 PySide6/PySide2 + UE5 MetaHuman 规范）。
 
 覆盖：
-- Phase 0 外部精修插件无侵入桥接：自动探测并一键联动 GS CurveTools / HairCardCreator / 手工多边形发片网格，
-  支持保真接管网格并自动补全 UE5 MetaHuman UV1 (rootUV) + RGBA 顶点色 + 头壳锁法线，以及反向送出曲线精修
+- 头皮直绘、NURBS 建片、网格逆向建片与按组分层，兼容历史发片导入
 - Phase 1 Alpha 通道自动识别 UV Shell：纯 NumPy 连通域切壳 + 交互式缩放平移画布 + Shift 划线合并 / Ctrl 划线拆分
   + 点击即赋选中发片 + 保持密度分布 UV 随机化
 - 曲线 / XGen Core / XGen IGS / Alembic 四源批量提取与 K-Means 聚类 + 曲率自适应 RMF 发片生成
 - MetaHuman 多级 LOD (LOD0 可保留外部精修原模) + 7 项规范体检 + 双模式 UE5 FBX 导出 (Mesh + Groom Cards)
 """
 
+from contextlib import contextmanager
 import json
+import sys
 import os
 
 import maya.cmds as cmds
@@ -26,14 +27,16 @@ except ImportError:
 	from PySide2 import QtCore, QtGui, QtWidgets
 	from shiboken2 import wrapInstance, isValid
 
-from Modeling import ZionHairCardAdapters as adapters
 from Modeling import ZionHairCardCore as core
 from Modeling import ZionHairCardMaya as mayaio
+from Modeling import ZionHairCardEdit as edit
+from Modeling import ZionHairCardSync as sync
+from Modeling import ZionHairCardUI as ui
 
 ZionMenuName = u"插片毛发工具 (HairCard)"
 ZionMenuOrder = 34
 
-_WINDOW_INSTANCE = None
+_WINDOW_INSTANCE = globals().get("_WINDOW_INSTANCE")
 
 _SOURCE_TAG_LABELS = {
 	"procedural": "程序",
@@ -162,19 +165,19 @@ class ProceduralRampWidget(QtWidgets.QWidget):
 	def _to_widget(self, t, v):
 		pad = 12.0
 		w = max(1.0, self.width() - 2 * pad)
-		h = max(1.0, self.height() - 2 * pad)
+		h = max(1.0, self.height() - 40.0)
 		span = max(1e-4, self._y_max - self._y_min)
 		x = pad + t * w
-		y = pad + (self._y_max - v) / span * h
+		y = 21.0 + (self._y_max - v) / span * h
 		return QtCore.QPointF(x, y)
 
 	def _from_widget(self, pos):
 		pad = 12.0
 		w = max(1.0, self.width() - 2 * pad)
-		h = max(1.0, self.height() - 2 * pad)
+		h = max(1.0, self.height() - 40.0)
 		span = max(1e-4, self._y_max - self._y_min)
 		t = max(0.0, min(1.0, (pos.x() - pad) / w))
-		v = max(self._y_min, min(self._y_max, self._y_max - (pos.y() - pad) / h * span))
+		v = max(self._y_min, min(self._y_max, self._y_max - (pos.y() - 21.0) / h * span))
 		return t, v
 
 	def _hit_point(self, pos, radius=13.0):
@@ -407,6 +410,7 @@ class UVAtlasCanvasWidget(QtWidgets.QWidget):
 
 	slotSelected = QtCore.Signal(int)
 	slotsStructureChanged = QtCore.Signal(list)
+	boxesEdited = QtCore.Signal(list)
 
 	def __init__(self, parent=None):
 		super().__init__(parent)
@@ -436,6 +440,10 @@ class UVAtlasCanvasWidget(QtWidgets.QWidget):
 		self._line_start_uv = None
 		self._line_end_uv = None
 		self._line_mode = None  # "merge" | "unmerge"
+		self.edit_mode = "select"
+		self._drag_slot = None
+		self._undo_slots = []
+		self._redo_slots = []
 
 	def set_data(self, slots, active_indices=None, selected_idx=0, reset_merge=False):
 		self._slots = list(slots or [])
@@ -524,10 +532,61 @@ class UVAtlasCanvasWidget(QtWidgets.QWidget):
 		return QtCore.QPointF(x, y)
 
 	def _slot_at_uv(self, u, v):
-		for i, sl in enumerate(self._slots):
+		for i in reversed(range(len(self._slots))):
+			sl = self._slots[i]
 			if sl.u_min <= u <= sl.u_max and sl.v_min <= v <= sl.v_max:
 				return i
 		return -1
+
+	def _snapshot(self):
+		return ([s.to_dict() for s in self._slots], self._selected_idx)
+
+	def restore_edit(self, redo=False):
+		stack, other = (self._redo_slots, self._undo_slots) if redo else (self._undo_slots, self._redo_slots)
+		if not stack:
+			return
+		other.append(self._snapshot())
+		data, selected = stack.pop()
+		self._commit_boxes([core.UVSlot.from_dict(d) for d in data], selected)
+
+	def _commit_boxes(self, slots, selected):
+		self.set_data(slots, self._active_indices, selected, reset_merge=True)
+		self.boxesEdited.emit(slots)
+
+	def _edit_box(self, mode, idx, a, b):
+		x, y = a
+		u, v = b
+		if mode == "draw":
+			return core.UVSlot(name=f"Slot_{len(self._slots)+1}", u_min=min(x, u), u_max=max(x, u),
+							   v_min=min(y, v), v_max=max(y, v))
+		slot = core.UVSlot.from_dict(self._slots[idx].to_dict())
+		if mode == "move":
+			du = max(-slot.u_min, min(1. - slot.u_max, u - x))
+			dv = max(-slot.v_min, min(1. - slot.v_max, v - y))
+			slot.u_min += du
+			slot.u_max += du
+			slot.v_min += dv
+			slot.v_max += dv
+		else:
+			if x < (slot.u_min + slot.u_max) * .5:
+				slot.u_min = min(u, slot.u_max - .001)
+			else:
+				slot.u_max = max(u, slot.u_min + .001)
+			if y < (slot.v_min + slot.v_max) * .5:
+				slot.v_min = min(v, slot.v_max - .001)
+			else:
+				slot.v_max = max(v, slot.v_min + .001)
+		return slot
+
+	def _finish_box(self, slot, idx):
+		if min(slot.u_max - slot.u_min, slot.v_max - slot.v_min) < .0009:
+			return
+		self._undo_slots.append(self._snapshot())
+		self._undo_slots = self._undo_slots[-40:]
+		self._redo_slots.clear()
+		slots = list(self._slots)
+		slots[idx:idx + 1] = [slot]
+		self._commit_boxes(slots, idx)
 
 	def wheelEvent(self, event):
 		delta = event.angleDelta().y()
@@ -575,6 +634,12 @@ class UVAtlasCanvasWidget(QtWidgets.QWidget):
 			return
 
 		idx = self._slot_at_uv(u, v)
+		if self.edit_mode == "draw":
+			idx = len(self._slots)
+		if self.edit_mode != "select" and idx >= 0:
+			self._drag_slot = (self.edit_mode, idx, tuple(np.clip([u, v], 0., 1.)), None)
+			event.accept()
+			return
 		if idx >= 0:
 			self._selected_idx = idx
 			self.update()
@@ -591,6 +656,12 @@ class UVAtlasCanvasWidget(QtWidgets.QWidget):
 			return
 
 		u, v = self._widget_to_uv(pos)
+		if self._drag_slot:
+			mode, idx, start, _ = self._drag_slot
+			self._drag_slot = (mode, idx, start, self._edit_box(mode, idx, start, np.clip([u, v], 0., 1.)))
+			self.update()
+			event.accept()
+			return
 		if self._line_start_uv is not None:
 			self._line_end_uv = (u, v)
 			self.update()
@@ -607,6 +678,15 @@ class UVAtlasCanvasWidget(QtWidgets.QWidget):
 			self._panning = False
 			self._pan_last = None
 			self.unsetCursor()
+			event.accept()
+			return
+
+		if self._drag_slot:
+			_, idx, _, slot = self._drag_slot
+			self._drag_slot = None
+			if slot:
+				self._finish_box(slot, idx)
+			self.update()
 			event.accept()
 			return
 
@@ -646,6 +726,9 @@ class UVAtlasCanvasWidget(QtWidgets.QWidget):
 			self._merge_groups = new_groups
 		else:
 			if len(hit_sources) < 2:
+				return
+			if len({(self._slots[i].udim, self._slots[i].rotation) for i in hit_indices}) > 1:
+				QtWidgets.QToolTip.showText(QtGui.QCursor.pos(), "请在同一 UDIM 和旋转角度内合并槽位。")
 				return
 			merged_set = set(hit_sources)
 			kept_groups = []
@@ -709,12 +792,24 @@ class UVAtlasCanvasWidget(QtWidgets.QWidget):
 
 			# Root 方向指示条
 			bar_h = min(4.0, h * 0.12)
-			bar_y = r.top() if self._root_at_top else (r.bottom() - bar_h)
-			p.fillRect(QtCore.QRectF(r.left() + 1.0, bar_y, max(1.0, r.width() - 2.0), bar_h), QtGui.QColor(78, 215, 196, 200))
+			start = self._root_at_top ^ (sl.rotation >= 180)
+			if sl.rotation in (90, 270):
+				bar = QtCore.QRectF(r.left() if start else r.right() - 3., r.top(), 3., r.height())
+			else:
+				bar = QtCore.QRectF(r.left(), r.top() if start else r.bottom() - bar_h, r.width(), bar_h)
+			p.fillRect(bar, QtGui.QColor(78, 215, 196, 200))
 
 			p.setPen(QtGui.QColor(240, 244, 248))
-			tag = f"{i}:{sl.name}" + (" [合]" if is_merged else "")
-			p.drawText(r.adjusted(3, 5, -3, -3), QtCore.Qt.AlignTop | QtCore.Qt.AlignLeft, tag)
+			tag = f"{i+1}  {sl.name}" + (" [合]" if is_merged else "")
+			if p.fontMetrics().horizontalAdvance(tag) > w - 16:
+				tag = str(i + 1) + ("+" if is_merged else "")
+			if w >= p.fontMetrics().horizontalAdvance(tag) + 6 and h >= p.fontMetrics().height() + 8:
+				p.drawText(r.adjusted(3, 5, -3, -3), QtCore.Qt.AlignTop | QtCore.Qt.AlignLeft, tag)
+
+		if self._drag_slot and self._drag_slot[-1]:
+			box = self._drag_slot[-1]
+			p.setPen(QtGui.QPen(QtGui.QColor(255, 208, 73), 2, QtCore.Qt.DashLine))
+			p.drawRect(QtCore.QRectF(self._uv_to_widget(box.u_min, box.v_max), self._uv_to_widget(box.u_max, box.v_min)))
 
 		# 绘制划线合并/拆分辅助线
 		if self._line_start_uv is not None and self._line_end_uv is not None:
@@ -735,11 +830,11 @@ class UVAtlasCanvasWidget(QtWidgets.QWidget):
 
 
 class FillCountPopup(QtWidgets.QDialog):
-	"""非模态悬浮插值补片实时调数窗（借鉴 HairCardCreator FillCountPopup）。"""
+	"""非模态补片预览。仅确认后保留本次生成的曲线。"""
 
 	def __init__(self, initial_count, mode, collide, offset_cm, apply_callback, cancel_callback, parent=None):
 		super().__init__(parent, QtCore.Qt.Tool)
-		self.setWindowTitle("实时调整补片数量 (Fill)")
+		self.setWindowTitle("补片预览")
 		self.setModal(False)
 		self.setAttribute(QtCore.Qt.WA_DeleteOnClose, True)
 		self.setMinimumWidth(310)
@@ -747,6 +842,7 @@ class FillCountPopup(QtWidgets.QDialog):
 		self._cancel_callback = cancel_callback
 		self._confirmed = False
 		self._syncing = False
+		self.finished.connect(self._finish)
 
 		lay = QtWidgets.QVBoxLayout(self)
 		lay.setContentsMargins(10, 10, 10, 10)
@@ -755,19 +851,21 @@ class FillCountPopup(QtWidgets.QDialog):
 		row_cnt = QtWidgets.QHBoxLayout()
 		self.sp_count = QtWidgets.QSpinBox()
 		self.sp_count.setRange(1, 32)
+		self.sp_count.setKeyboardTracking(False)
 		self.sp_count.setValue(int(initial_count))
 		self.sld_count = QtWidgets.QSlider(QtCore.Qt.Horizontal)
-		self.sld_count.setRange(1, 20)
-		self.sld_count.setValue(min(20, int(initial_count)))
-		row_cnt.addWidget(QtWidgets.QLabel("补片数:"))
+		self.sld_count.setRange(self.sp_count.minimum(), self.sp_count.maximum())
+		self.sld_count.setValue(self.sp_count.value())
+		row_cnt.addWidget(QtWidgets.QLabel("补片数量"))
 		row_cnt.addWidget(self.sld_count, 1)
 		row_cnt.addWidget(self.sp_count)
 		lay.addLayout(row_cnt)
 
 		row_opt = QtWidgets.QHBoxLayout()
 		self.cmb_mode = QtWidgets.QComboBox()
-		self.cmb_mode.addItem("顺序链式 Fill", "chain")
-		self.cmb_mode.addItem("空间体积 Fill Plus", "volume")
+		self.cmb_mode.addItem("顺序补片", "chain")
+		self.cmb_mode.addItem("空间补片", "volume")
+		self.cmb_mode.setToolTip("顺序模式在每对相邻引导线之间插入指定数量。空间模式需要至少三条引导线，数量为总数。")
 		m_idx = self.cmb_mode.findData(mode)
 		if m_idx >= 0:
 			self.cmb_mode.setCurrentIndex(m_idx)
@@ -779,21 +877,27 @@ class FillCountPopup(QtWidgets.QDialog):
 		self.sp_offset.setSingleStep(0.05)
 		self.sp_offset.setSuffix(" cm")
 		self.sp_offset.setValue(float(offset_cm))
+		self.sp_offset.setEnabled(bool(collide))
+		self.cb_collide.toggled.connect(self.sp_offset.setEnabled)
 		row_opt.addWidget(self.cmb_mode, 1)
 		row_opt.addWidget(self.cb_collide)
 		row_opt.addWidget(self.sp_offset)
 		lay.addLayout(row_opt)
 
 		self.lbl_info = QtWidgets.QLabel("拖动滑块实时预览补片效果，确认后保留。")
-		self.lbl_info.setStyleSheet("color: #9aa5b1; font-size: 11px;")
+		self.lbl_info.setWordWrap(True)
+		self.lbl_info.setProperty("kind", "hint")
 		lay.addWidget(self.lbl_info)
 
 		btn_row = QtWidgets.QHBoxLayout()
 		self.btn_ok = QtWidgets.QPushButton("确认保留")
-		self.btn_ok.setStyleSheet("font-weight: bold; background-color: #2d6a4f; color: white;")
+		self.btn_ok.setProperty("tone", "primary")
+		self.btn_ok.setDefault(True)
 		self.btn_cancel = QtWidgets.QPushButton("取消并还原")
 		self.btn_ok.clicked.connect(self._on_confirm)
+		self.btn_cancel.setAutoDefault(False)
 		self.btn_cancel.clicked.connect(self._on_cancel)
+		self.btn_cancel.setToolTip("Esc 或关闭弹窗也会取消预览。")
 		btn_row.addWidget(self.btn_ok)
 		btn_row.addWidget(self.btn_cancel)
 		lay.addLayout(btn_row)
@@ -816,39 +920,48 @@ class FillCountPopup(QtWidgets.QDialog):
 		if self._syncing:
 			return
 		self._syncing = True
-		self.sld_count.setValue(min(20, int(val)))
+		self.sld_count.setValue(int(val))
 		self._syncing = False
 		self._trigger_apply()
 
 	def _trigger_apply(self, *_):
-		if callable(self._apply_callback):
-			info_txt = self._apply_callback(
-				self.sp_count.value(),
-				self.cmb_mode.currentData(),
-				self.cb_collide.isChecked(),
-				self.sp_offset.value(),
+		if not callable(self._apply_callback):
+			return
+		try:
+			info = self._apply_callback(
+				self.sp_count.value(), self.cmb_mode.currentData(),
+				self.cb_collide.isChecked(), self.sp_offset.value(),
 			)
-			if info_txt:
-				self.lbl_info.setText(str(info_txt))
+			self.btn_ok.setEnabled(True)
+			if info:
+				self.lbl_info.setText(str(info))
+		except RuntimeError as exc:
+			self.btn_ok.setEnabled(False)
+			self.lbl_info.setText(str(exc))
 
 	def _on_confirm(self):
-		self._confirmed = True
-		self.close()
+		self.accept()
 
 	def _on_cancel(self):
-		self._confirmed = False
-		if callable(self._cancel_callback):
-			self._cancel_callback()
-		self.close()
+		self.reject()
+
+	def _finish(self, result):
+		# Qt 会把 Esc、标题栏关闭按钮和 reject() 统一送到 finished。
+		self._confirmed = result == QtWidgets.QDialog.Accepted
+		cancel = self._cancel_callback
+		self._cancel_callback = self._apply_callback = None
+		if not self._confirmed and callable(cancel):
+			cancel()
 
 
 class ZionHairCardWindow(QtWidgets.QDialog):
-	"""Zion 插片毛发管线主面板（Phase 0 外部桥接 + Phase 1 Alpha UV + Phase 2 单卡热更新与曲线工具 + UE5 MetaHuman 交付）。"""
+	"""Zion 插片毛发管线主面板（内置建片 + Alpha UV + 单卡热更新与曲线工具 + UE5 MetaHuman 交付）。"""
 
 	def __init__(self, parent=None):
 		super().__init__(parent or _maya_main_window())
-		self.setWindowTitle(f"Zion {ZionMenuName} v{core.TOOL_VERSION}  [GS/HCC 桥接 · Alpha UV · 单卡精修 · UE5 MetaHuman]")
-		self.setMinimumSize(940, 810)
+		self.setWindowTitle(f"Zion 发片工具  ·  Hair Cards  {core.TOOL_VERSION}")
+		self.setMinimumSize(390, 460)
+		self.resize(960, 820)
 		self.setWindowFlag(QtCore.Qt.WindowContextHelpButtonHint, False)
 		self.setWindowFlag(QtCore.Qt.WindowCloseButtonHint, True)
 		self.setWindowFlag(QtCore.Qt.WindowMinimizeButtonHint, True)
@@ -860,19 +973,16 @@ class ZionHairCardWindow(QtWidgets.QDialog):
 		self.current_layer_idx = 0
 		self._syncing_ui = False
 		self._lod_meshes = {}
-		self._plugin_status = {}
+		self._lod_revision = None
 		self._override_clipboard = None
 		self._fill_popup = None
 		self._fill_session = None
 
-		self._live_flush_timer = QtCore.QTimer(self)
-		self._live_flush_timer.setSingleShot(True)
-		self._live_flush_timer.setInterval(16)
-		self._live_flush_timer.timeout.connect(self._flush_live_curve_sync)
-		self._live_sync = mayaio.LiveCurveSyncController(self._schedule_live_flush)
+		self._live_sync = sync.install()
 
 		self._build_ui()
-		self._refresh_plugin_bridge_status()
+		self._live_sync.scene_opened.connect(self._on_scene_opened)
+		self._live_sync.enabled_changed.connect(self._show_sync_state)
 		self._sync_from_scene_if_any()
 		self._refresh_layer_list()
 		self._load_layer_to_ui()
@@ -880,131 +990,279 @@ class ZionHairCardWindow(QtWidgets.QDialog):
 		self._update_hud_stats()
 
 	def _build_ui(self):
-		root_lay = QtWidgets.QVBoxLayout(self)
-		root_lay.setSpacing(8)
-
-		# 顶部 HUD：头皮 / 代理头壳 + 实时面数统计
-		hud_box = QtWidgets.QGroupBox("场景绑定与实时预算 (UE5 MetaHuman)")
-		hud_lay = QtWidgets.QGridLayout(hud_box)
-
-		self.le_scalp = QtWidgets.QLineEdit()
-		self.le_scalp.setPlaceholderText("拾取头皮网格 (用于发根吸附、发根方向校验、头皮法线对齐与 UV1 rootUV 投影)")
-		self.btn_pick_scalp = QtWidgets.QPushButton("拾取选中")
-		self.btn_pick_scalp.clicked.connect(lambda: self._pick_mesh_to(self.le_scalp))
-
-		self.le_proxy = QtWidgets.QLineEdit()
-		self.le_proxy.setPlaceholderText("可选：拾取平滑包裹头壳 Proxy Dome (用于法线传递，留空则自动球心估算)")
-		self.btn_pick_proxy = QtWidgets.QPushButton("拾取选中")
-		self.btn_pick_proxy.clicked.connect(lambda: self._pick_mesh_to(self.le_proxy))
-
-		self.lbl_hud_stats = QtWidgets.QLabel("层数: 0 | 发片: 0 | 三角面: 0 / 25,000 (LOD0)")
-		self.lbl_hud_stats.setStyleSheet("font-weight: bold; color: #8ad4b2;")
-		self.prog_budget = QtWidgets.QProgressBar()
-		self.prog_budget.setRange(0, 25000)
-		self.prog_budget.setMaximumHeight(14)
-
-		self.btn_dock_workspace = QtWidgets.QPushButton("停靠到 Maya 侧栏")
+		self.setObjectName("hairRoot")
+		ui.style_panel(self)
+		root = QtWidgets.QVBoxLayout(self)
+		root.setContentsMargins(0, 0, 0, 0)
+		root.setSpacing(0)
+		header = QtWidgets.QFrame()
+		header.setObjectName("hairHeader")
+		bar = QtWidgets.QHBoxLayout(header)
+		bar.setContentsMargins(13, 10, 13, 10)
+		bar.setSpacing(8)
+		self.logo = QtWidgets.QLabel()
+		self.logo.setPixmap(ui.icon("hair", ui.ACCENT, 28).pixmap(28, 28))
+		self.brand = ui.label("ZION   发片工具", "brand")
+		self.btn_layers = QtWidgets.QPushButton("图层")
+		self.btn_layers.setIcon(ui.icon("layers", ui.ACCENT))
+		self.btn_layers.setCheckable(True)
+		self.btn_layers.setToolTip("打开图层管理，再点一次回到工作区。")
+		self.btn_layers.toggled.connect(self._arrange_workspace)
+		self.layer_prompt = ui.label("当前层")
+		self.cmb_layer = QtWidgets.QComboBox()
+		self.cmb_layer.setAccessibleName("当前图层")
+		self.cmb_layer.setSizePolicy(QtWidgets.QSizePolicy.Ignored, QtWidgets.QSizePolicy.Fixed)
+		self.cmb_layer.setMaximumWidth(236)
+		self.btn_live_sync = QtWidgets.QPushButton()
+		self.btn_live_sync.setCheckable(True)
+		self.btn_live_sync.setProperty("tone", "sync")
+		self.btn_live_sync.setToolTip("所有可编辑层跟随曲线和主控更新。关窗后仍有效，点击可暂停或恢复。")
+		self.btn_live_sync.toggled.connect(self._on_toggle_live_sync)
+		self.btn_dock_workspace = QtWidgets.QPushButton("停靠")
+		self.btn_dock_workspace.setIcon(ui.icon("dock"))
+		self.btn_dock_workspace.setToolTip("停靠到 Maya 侧栏")
+		self.btn_dock_workspace.setAccessibleName("停靠到 Maya 侧栏")
 		self.btn_dock_workspace.clicked.connect(self._on_dock_to_maya_workspace)
+		for ctrl in (self.logo, self.brand, self.btn_layers):
+			bar.addWidget(ctrl)
+		self.header_space = QtWidgets.QWidget()
+		self.header_space.setFixedWidth(23)
+		bar.addWidget(self.header_space)
+		bar.addWidget(self.layer_prompt)
+		bar.addWidget(self.cmb_layer, 5)
+		bar.addStretch(1)
+		bar.addWidget(self.btn_live_sync)
+		bar.addWidget(self.btn_dock_workspace)
+		root.addWidget(header)
 
-		hud_lay.addWidget(QtWidgets.QLabel("头皮模型:"), 0, 0)
-		hud_lay.addWidget(self.le_scalp, 0, 1)
-		hud_lay.addWidget(self.btn_pick_scalp, 0, 2)
-		hud_lay.addWidget(self.btn_dock_workspace, 0, 3)
-		hud_lay.addWidget(QtWidgets.QLabel("代理头壳:"), 1, 0)
-		hud_lay.addWidget(self.le_proxy, 1, 1)
-		hud_lay.addWidget(self.btn_pick_proxy, 1, 2, 1, 2)
-		hud_lay.addWidget(self.lbl_hud_stats, 2, 0, 1, 2)
-		hud_lay.addWidget(self.prog_budget, 2, 2, 1, 2)
-		root_lay.addWidget(hud_box)
+		self.work_lay = QtWidgets.QHBoxLayout()
+		self.work_lay.setContentsMargins(12, 12, 12, 10)
+		self.work_lay.setSpacing(13)
+		self.rail = ui.scroll(self._build_layer_rail())
+		self.work_lay.addWidget(self.rail)
+		self.cmb_layer.currentIndexChanged.connect(self.lst_layers.setCurrentRow)
+		self.tabs = ui.Tabs()
+		self.tabs.addTab(ui.scroll(self._build_tab_extract()), "建片")
+		self.tabs.addTab(self._build_tab_geometry(), "精修")
+		self.tabs.addTab(ui.scroll(self._build_tab_uv()), "UV 图集")
+		self.tabs.addTab(self._build_tab_export(), "导出")
+		self.work_lay.addWidget(self.tabs, 1)
+		root.addLayout(self.work_lay, 1)
 
-		# 主体 4 页签
-		self.tabs = QtWidgets.QTabWidget()
-		self.tabs.addTab(self._build_tab_extract(), "1. 发片接入与分层")
-		self.tabs.addTab(self._build_tab_geometry(), "2. 形态与单卡精修")
-		self.tabs.addTab(self._build_tab_uv(), "3. UV 图集与 Alpha 识别")
-		self.tabs.addTab(self._build_tab_export(), "4. 后处理与 UE5 导出")
-		root_lay.addWidget(self.tabs, 1)
+		footer = QtWidgets.QFrame()
+		footer.setObjectName("hairFooter")
+		f = QtWidgets.QVBoxLayout(footer)
+		f.setContentsMargins(14, 8, 14, 9)
+		f.setSpacing(5)
+		self.lbl_hud_stats = ui.label("", "count")
+		self.prog_budget = QtWidgets.QProgressBar()
+		self.prog_budget.setTextVisible(False)
+		self.prog_budget.setFixedHeight(6)
+		self.prog_budget.setAccessibleName("LOD0 三角面预算")
+		f.addLayout(ui.row(self.lbl_hud_stats, (self.prog_budget, 1), spacing=14))
+		self.lbl_status = ui.label("选择建片方式，或切换到已有图层继续精修。", wrap=True)
+		self.lbl_status.setTextFormat(QtCore.Qt.PlainText)
+		self.lbl_status.setTextInteractionFlags(QtCore.Qt.TextSelectableByMouse)
+		f.addWidget(self.lbl_status)
+		root.addWidget(footer)
 
-		self.lbl_status = QtWidgets.QLabel("就绪：可直接接管 GS CurveTools / HairCardCreator / 手工发片网格，或从曲线/XGen 批量生成。")
-		root_lay.addWidget(self.lbl_status)
+		self.tabs.currentChanged.connect(self._on_page_changed)
+		self._wheel_guard = ui.WheelGuard(self)
+		for ctrl in self.findChildren(QtWidgets.QAbstractSpinBox) + self.findChildren(QtWidgets.QComboBox):
+			ctrl.setFocusPolicy(QtCore.Qt.StrongFocus)
+			ctrl.installEventFilter(self._wheel_guard)
+			if isinstance(ctrl, QtWidgets.QAbstractSpinBox):
+				ctrl.setKeyboardTracking(False)
+			elif ctrl is not self.cmb_layer:
+				ctrl.setSizeAdjustPolicy(QtWidgets.QComboBox.AdjustToMinimumContentsLengthWithIcon)
+				ctrl.setMinimumContentsLength(5)
+		for button in self.findChildren(QtWidgets.QPushButton):
+			button.setAutoDefault(False)
+		self._arrange_workspace()
 
-	# ---------------- Tab 1 ----------------
+	def resizeEvent(self, event):
+		super().resizeEvent(event)
+		if hasattr(self, "rail"):
+			self._arrange_workspace()
+
+	def _on_page_changed(self, page):
+		if page != 3:
+			return
+		revision = mayaio.layer_revision()
+		if self.tbl_report.rowCount() and self._report_revision != revision:
+			self._reset_report()
+		if not self._lod_meshes:
+			self.lbl_lod_info.setText("未生成 LOD 时，直接合并现有发片层导出。")
+		elif self._lod_revision != revision:
+			self.lbl_lod_info.setText("发片已修改。包含 LOD 时会按当前造型重新生成导出副本。")
+
+	def _arrange_workspace(self, *_):
+		compact = self.width() < 860
+		drawer = compact and self.btn_layers.isChecked()
+		for w in (self.logo, self.brand, self.layer_prompt, self.header_space):
+			w.setVisible(not compact)
+		self.btn_layers.setVisible(compact)
+		self.btn_layers.setText("返回" if drawer else "图层")
+		self.btn_dock_workspace.setText("" if compact else "停靠")
+		self.cmb_layer.setMaximumWidth(16777215 if compact else 236)
+		self.rail.setMaximumWidth(16777215 if compact else 232)
+		self.rail.setMinimumWidth(0 if compact else 232)
+		self.tabs.setVisible(not drawer)
+		self.rail.setVisible(not compact or drawer)
+		if not compact and self.btn_layers.isChecked():
+			self.btn_layers.setChecked(False)
+
+	def _build_layer_rail(self):
+		pane = QtWidgets.QFrame()
+		pane.setObjectName("hairRail")
+		lay = QtWidgets.QVBoxLayout(pane)
+		lay.setContentsMargins(10, 9, 10, 12)
+		lay.setSpacing(8)
+		def layer_button(icon, tip, slot):
+			b = QtWidgets.QPushButton()
+			b.setIcon(ui.icon(icon, "#d4dfe9", 17))
+			b.setToolTip(tip)
+			b.setAccessibleName(tip)
+			b.setProperty("tone", "icon")
+			b.clicked.connect(slot)
+			return b
+		self.btn_add_layer = layer_button("add", "新增图层", self._on_add_layer)
+		self.btn_dup_layer = layer_button("copy", "复制当前层", self._on_dup_layer)
+		self.btn_del_layer = layer_button("minus", "从列表移除当前层，保留场景对象并参与导出", self._on_del_layer)
+		lay.addLayout(ui.row(ui.label("发片图层", "section"), 1, self.btn_add_layer,
+							  self.btn_dup_layer, self.btn_del_layer, spacing=2))
+		self.lst_layers = QtWidgets.QListWidget()
+		self.lst_layers.setMinimumHeight(120)
+		self.lst_layers.setMouseTracking(True)
+		self.lst_layers.setItemDelegate(ui.LayerDelegate(self.lst_layers))
+		self.lst_layers.setVerticalScrollMode(QtWidgets.QAbstractItemView.ScrollPerPixel)
+		self.lst_layers.currentRowChanged.connect(self._on_layer_selected)
+		self.lst_layers.itemDoubleClicked.connect(lambda *_: self.btn_native_edit.click())
+		self.lst_layers.setToolTip("单击切层，双击显示引导线并进入精修。")
+		lay.addWidget(self.lst_layers, 1)
+		self.btn_native_edit = QtWidgets.QPushButton("精修当前层")
+		self.btn_native_edit.clicked.connect(self._on_native_edit)
+		self.btn_native_edit.setProperty("tone", "primary")
+		lay.addWidget(self.btn_native_edit)
+		self.btn_rebuild_cur = QtWidgets.QPushButton("重建当前层")
+		self.btn_rebuild_all = QtWidgets.QPushButton("重建全部")
+		self.btn_rebuild_cur.setToolTip("按源曲线重建当前层")
+		self.btn_rebuild_all.setToolTip("按各层源曲线重建全部程序层")
+		self.btn_rebuild_cur.clicked.connect(self._on_rebuild_current_from_curves)
+		self.btn_rebuild_all.clicked.connect(self._on_rebuild_all)
+		lay.addLayout(ui.row(self.btn_rebuild_cur, self.btn_rebuild_all))
+		lay.addSpacing(4)
+		lay.addWidget(ui.label("视口显示", "section"))
+		self.btn_vis_all = QtWidgets.QPushButton("全部显示")
+		self.btn_vis_crv = QtWidgets.QPushButton("仅引导线")
+		self.btn_vis_geo = QtWidgets.QPushButton("仅发片")
+		self.btn_vis_hide = QtWidgets.QPushButton("隐藏")
+		self.btn_vis_freeze = QtWidgets.QPushButton("冻结发片")
+		self.btn_color_mode = QtWidgets.QPushButton("分层着色")
+		for b in (self.btn_vis_all, self.btn_vis_crv, self.btn_vis_geo, self.btn_vis_hide, self.btn_vis_freeze, self.btn_color_mode):
+			b.setCheckable(True)
+		self.btn_vis_all.clicked.connect(lambda: self._on_set_layer_display(True, True))
+		self.btn_vis_crv.clicked.connect(lambda: self._on_set_layer_display(False, True))
+		self.btn_vis_geo.clicked.connect(lambda: self._on_set_layer_display(True, False))
+		self.btn_vis_hide.clicked.connect(lambda: self._on_set_layer_display(False, False))
+		self.btn_vis_freeze.toggled.connect(lambda chk: self._on_set_layer_display(frozen=chk))
+		self.btn_color_mode.toggled.connect(self._on_toggle_color_mode)
+		self.btn_guide_color = QtWidgets.QPushButton("引导线颜色")
+		self.btn_reset_guide_color = QtWidgets.QPushButton("还原线色")
+		self.btn_guide_color.clicked.connect(lambda: self._on_guide_color(False))
+		self.btn_reset_guide_color.clicked.connect(lambda: self._on_guide_color(True))
+		lay.addLayout(ui.grid([self.btn_vis_all, self.btn_vis_hide, self.btn_vis_crv, self.btn_vis_geo,
+							   self.btn_vis_freeze, self.btn_color_mode, self.btn_guide_color, self.btn_reset_guide_color]))
+		self.cmb_vp_trans = QtWidgets.QComboBox()
+		for title, key in (("透明 · 深度剥离", "depth_peeling"), ("透明 · 对象排序", "object_sorting"),
+						   ("透明 · Alpha 硬切", "alpha_cut"), ("透明 · 简单快速", "simple")):
+			self.cmb_vp_trans.addItem(title, key)
+		self.cmb_vp_trans.currentIndexChanged.connect(self._on_viewport_transparency_changed)
+		lay.addWidget(self.cmb_vp_trans)
+		return pane
+
 	def _build_tab_extract(self):
-		w = QtWidgets.QWidget()
-		lay = QtWidgets.QVBoxLayout(w)
-		lay.setSpacing(6)
+		w, lay = ui.page()
+		targets = QtWidgets.QGroupBox("场景模型")
+		form = QtWidgets.QGridLayout(targets)
+		form.setColumnStretch(1, 1)
+		self.le_scalp = QtWidgets.QLineEdit()
+		self.le_scalp.setPlaceholderText("选择头皮网格后拾取")
+		self.le_scalp.setToolTip("头皮用于直绘、贴合、法线对齐和 rootUV 投影。曲线和网格建片可留空。")
+		self.le_proxy = QtWidgets.QLineEdit()
+		self.le_proxy.setPlaceholderText("可选，留空自动估算")
+		self.btn_pick_scalp = QtWidgets.QPushButton("拾取")
+		self.btn_pick_proxy = QtWidgets.QPushButton("拾取")
+		for i, (name, field, button) in enumerate((("头皮", self.le_scalp, self.btn_pick_scalp),
+													 ("代理头壳", self.le_proxy, self.btn_pick_proxy))):
+			field.setClearButtonEnabled(True)
+			field.editingFinished.connect(self._sync_brush_options_if_loaded)
+			button.clicked.connect(lambda checked=False, dest=field: self._pick_mesh_to(dest))
+			button.setAccessibleName("拾取" + name)
+			form.addWidget(QtWidgets.QLabel(name), i, 0)
+			form.addWidget(field, i, 1)
+			form.addWidget(button, i, 2)
+		lay.addWidget(targets)
 
-		# 1A. Phase 0 核心：外部精修插件桥接 & 手工发片接管（置顶）
-		bridge_box = QtWidgets.QGroupBox("外部精修插件桥接与手工发片接管 (GS CurveTools / HairCardCreator / 手工网格)")
+		self.btn_native_place = ui.CreateButton("place", "头皮直绘", "在视口画发片", "#7dd9c3")
+		self.btn_native_curves = ui.CreateButton("curve", "曲线建片", "选 NURBS 曲线", "#8bbff3")
+		self.btn_native_mesh = ui.CreateButton("mesh", "网格转片", "选条带网格", "#ecbc84")
+		self.btn_native_place.clicked.connect(self._on_native_place)
+		self.btn_native_curves.clicked.connect(lambda: self._on_native_create("nurbsCurve"))
+		self.btn_native_mesh.clicked.connect(lambda: self._on_native_create("mesh"))
+		self.btn_native_mesh.setToolTip("按连通片提取中心线并拟合发片。需保留原拓扑和 UV 时，请用保真导入。")
+		self.cb_native_separate = QtWidgets.QCheckBox("按选中对象或组分别建层")
+		lay.addSpacing(4)
+		lay.addLayout(ui.row(ui.label("创建发片", "section"), 1, self.cb_native_separate))
+		lay.addLayout(ui.grid([self.btn_native_place, self.btn_native_curves, self.btn_native_mesh], 3))
+		self.build_hint = ui.label("", wrap=True)
+		lay.addWidget(self.build_hint)
+		lay.addSpacing(5)
+		self.btn_batch = ui.fold(lay, "批量提取    /    XGen、曲线、Alembic", self._build_batch())
+		self.btn_legacy_import = ui.fold(lay, "保真导入与旧场景交换", self._build_bridge())
+		lay.addStretch()
+		return w
+
+	def _build_bridge(self):
+		bridge_box = QtWidgets.QWidget()
 		b_lay = QtWidgets.QVBoxLayout(bridge_box)
-
-		plug_row = QtWidgets.QHBoxLayout()
-		self.lbl_gs_status = QtWidgets.QLabel("GS CurveTools: 检测中...")
-		self.btn_launch_gs = QtWidgets.QPushButton("打开 GS")
-		self.btn_launch_gs.clicked.connect(lambda: self._on_launch_external("gs_curvetools"))
-
-		self.lbl_hcc_status = QtWidgets.QLabel("HairCardCreator: 检测中...")
-		self.btn_launch_hcc = QtWidgets.QPushButton("打开 HCC")
-		self.btn_launch_hcc.clicked.connect(lambda: self._on_launch_external("haircard_creator"))
-
-		self.btn_refresh_plugins = QtWidgets.QPushButton("刷新检测")
-		self.btn_refresh_plugins.clicked.connect(self._refresh_plugin_bridge_status)
-
-		plug_row.addWidget(self.lbl_gs_status)
-		plug_row.addWidget(self.btn_launch_gs)
-		plug_row.addSpacing(12)
-		plug_row.addWidget(self.lbl_hcc_status)
-		plug_row.addWidget(self.btn_launch_hcc)
-		plug_row.addStretch(1)
-		plug_row.addWidget(self.btn_refresh_plugins)
-		b_lay.addLayout(plug_row)
-
-		opt_row = QtWidgets.QHBoxLayout()
 		self.cmb_ingest_mode = QtWidgets.QComboBox()
-		self.cmb_ingest_mode.addItem("保真接管网格 + 自动补齐 MetaHuman 通道 (推荐：保留 GS/HCC 精修造型与 UV0)", "preserve_mesh")
-		self.cmb_ingest_mode.addItem("提取源曲线交由 Zion 重建发片 (用于统一改截面/重新分布)", "curves_to_zion")
+		self.cmb_ingest_mode.addItem("保真导入网格，保留拓扑与 UV0", "preserve_mesh")
+		self.cmb_ingest_mode.addItem("从历史节点提取引导线重建", "curves_to_zion")
 
 		bridge_def = self.spec_data.get("bridge_defaults", {})
-		self.cb_auto_fix_uv_root = QtWidgets.QCheckBox("自动翻转反向 UV0 (确保 Root 在顶)")
+		self.cb_auto_fix_uv_root = QtWidgets.QCheckBox("翻转反向 UV0")
 		self.cb_auto_fix_uv_root.setChecked(bool(bridge_def.get("auto_fix_uv_root_top", False)))
-		self.cb_ext_extract_curves = QtWidgets.QCheckBox("同步提取中心线 (支持 LOD1/2)")
+		self.cb_ext_extract_curves = QtWidgets.QCheckBox("提取中心线")
 		self.cb_ext_extract_curves.setChecked(True)
 
-		opt_row.addWidget(QtWidgets.QLabel("接管模式:"))
-		opt_row.addWidget(self.cmb_ingest_mode, 1)
-		opt_row.addWidget(self.cb_auto_fix_uv_root)
-		opt_row.addWidget(self.cb_ext_extract_curves)
-		b_lay.addLayout(opt_row)
-
-		act_row = QtWidgets.QHBoxLayout()
-		self.btn_ingest_external = QtWidgets.QPushButton("从选中接管发片到当前层 (GS / HCC / 手工网格)")
-		self.btn_ingest_external.setStyleSheet("font-weight: bold; background-color: #2d6a4f; color: white; padding: 7px;")
+		b_lay.addLayout(ui.row("接管模式", (self.cmb_ingest_mode, 1)))
+		b_lay.addLayout(ui.row(self.cb_auto_fix_uv_root, self.cb_ext_extract_curves))
+		self.btn_ingest_external = QtWidgets.QPushButton("导入选中发片到当前层")
+		self.btn_ingest_external.setProperty("tone", "primary")
 		self.btn_ingest_external.clicked.connect(self._on_ingest_external_selected)
 
-		self.btn_ingest_all_hcc = QtWidgets.QPushButton("一键导入全部 HCC 集合")
+		self.btn_ingest_all_hcc = QtWidgets.QPushButton("导入全部 HCC 集合")
 		self.btn_ingest_all_hcc.clicked.connect(self._on_ingest_all_hcc)
 
-		self.btn_refresh_ext_mh = QtWidgets.QPushButton("刷新外部层 MetaHuman 通道")
+		self.btn_refresh_ext_mh = QtWidgets.QPushButton("刷新外部层通道")
 		self.btn_refresh_ext_mh.clicked.connect(self._on_refresh_external_layer)
 
-		self.btn_send_curves_ext = QtWidgets.QPushButton("送出当前层曲线去精修")
+		self.btn_send_curves_ext = QtWidgets.QPushButton("导出独立曲线副本")
 		self.btn_send_curves_ext.clicked.connect(self._on_export_curves_for_external)
 
-		act_row.addWidget(self.btn_ingest_external, 2)
-		act_row.addWidget(self.btn_ingest_all_hcc, 1)
-		act_row.addWidget(self.btn_refresh_ext_mh, 1)
-		act_row.addWidget(self.btn_send_curves_ext, 1)
-		b_lay.addLayout(act_row)
-		lay.addWidget(bridge_box)
+		b_lay.addLayout(ui.grid([self.btn_ingest_external, self.btn_ingest_all_hcc,
+								 self.btn_refresh_ext_mh, self.btn_send_curves_ext]))
+		return bridge_box
 
-		# 1B. 曲线 / XGen / Alembic 程序化批量生成
-		src_box = QtWidgets.QGroupBox("程序化批量提取（NURBS 曲线 / Alembic .abc / XGen 可选）")
+	def _build_batch(self):
+		src_box = QtWidgets.QWidget()
 		src_lay = QtWidgets.QVBoxLayout(src_box)
 		mode_row = QtWidgets.QHBoxLayout()
-		self.rb_src_maya = QtWidgets.QRadioButton("从当前 Maya 选中 NURBS 曲线 / XGen 提取")
-		self.rb_src_abc = QtWidgets.QRadioButton("从本地 .abc 文件提取")
+		self.rb_src_maya = QtWidgets.QRadioButton("选中曲线 / XGen")
+		self.rb_src_abc = QtWidgets.QRadioButton("Alembic")
 		self.rb_src_maya.setChecked(True)
-		self.cb_prefer_guides = QtWidgets.QCheckBox("优先提取 Guides 引导线")
+		self.cb_prefer_guides = QtWidgets.QCheckBox("优先引导线")
 		mode_row.addWidget(self.rb_src_maya)
 		mode_row.addWidget(self.rb_src_abc)
 		mode_row.addStretch(1)
@@ -1020,6 +1278,9 @@ class ZionHairCardWindow(QtWidgets.QDialog):
 		abc_row.addWidget(self.le_src_abc, 1)
 		abc_row.addWidget(self.btn_browse_abc)
 		src_lay.addLayout(abc_row)
+		for obj in (self.le_src_abc, self.btn_browse_abc):
+			obj.setEnabled(False)
+			self.rb_src_abc.toggled.connect(obj.setEnabled)
 
 		smp_lay = QtWidgets.QGridLayout()
 		self.sp_sample_ratio = QtWidgets.QDoubleSpinBox()
@@ -1036,118 +1297,263 @@ class ZionHairCardWindow(QtWidgets.QDialog):
 		self.sp_min_spacing.setDecimals(2)
 		self.sp_min_spacing.setSuffix(" cm")
 
-		self.cb_enable_clump = QtWidgets.QCheckBox("启用 K-Means 发束聚类")
+		self.cb_enable_clump = QtWidgets.QCheckBox("发束聚类")
 		self.sp_clump_count = QtWidgets.QSpinBox()
 		self.sp_clump_count.setRange(1, 2000)
 		self.sp_clump_count.setValue(64)
 
-		smp_lay.addWidget(QtWidgets.QLabel("保留比例:"), 0, 0)
-		smp_lay.addWidget(self.sp_sample_ratio, 0, 1)
-		smp_lay.addWidget(QtWidgets.QLabel("上限条数:"), 0, 2)
-		smp_lay.addWidget(self.sp_max_strands, 0, 3)
-		smp_lay.addWidget(QtWidgets.QLabel("发根最小间距:"), 0, 4)
-		smp_lay.addWidget(self.sp_min_spacing, 0, 5)
-		smp_lay.addWidget(self.cb_enable_clump, 1, 0, 1, 4)
-		smp_lay.addWidget(QtWidgets.QLabel("聚类发片数:"), 1, 4)
-		smp_lay.addWidget(self.sp_clump_count, 1, 5)
+		self.sp_clump_count.setEnabled(False)
+		self.cb_enable_clump.toggled.connect(self.sp_clump_count.setEnabled)
+		for i, (name, field) in enumerate((("保留比例", self.sp_sample_ratio), ("上限条数", self.sp_max_strands),
+										 ("根部间距", self.sp_min_spacing), (self.cb_enable_clump, self.sp_clump_count))):
+			smp_lay.addWidget(QtWidgets.QLabel(name) if isinstance(name, str) else name, i//2, i%2*2)
+			smp_lay.addWidget(field, i//2, i%2*2+1)
 		src_lay.addLayout(smp_lay)
-		lay.addWidget(src_box)
-
-		# 1C. 发片分层管理
-		lyr_box = QtWidgets.QGroupBox("发片分层管理（统一承载外部精修层与程序生成层，Message 防重命名绑定）")
-		lyr_outer = QtWidgets.QVBoxLayout(lyr_box)
-		lyr_lay = QtWidgets.QHBoxLayout()
-		self.lst_layers = QtWidgets.QListWidget()
-		self.lst_layers.currentRowChanged.connect(self._on_layer_selected)
-		lyr_lay.addWidget(self.lst_layers, 1)
-
-		btn_col = QtWidgets.QVBoxLayout()
-		self.btn_add_layer = QtWidgets.QPushButton("新增图层")
-		self.btn_dup_layer = QtWidgets.QPushButton("复制当前层")
-		self.btn_del_layer = QtWidgets.QPushButton("删除当前层")
-		self.btn_extract_gen = QtWidgets.QPushButton("从曲线/XGen 批量生成当前层")
-		self.btn_extract_gen.setStyleSheet("font-weight: bold; background-color: #2c5282; color: white; padding: 6px;")
-		self.btn_rebuild_cur = QtWidgets.QPushButton("无损重建当前层 (按源曲线)")
-		self.btn_rebuild_all = QtWidgets.QPushButton("无损重建全部程序层")
-
-		self.btn_add_layer.clicked.connect(self._on_add_layer)
-		self.btn_dup_layer.clicked.connect(self._on_dup_layer)
-		self.btn_del_layer.clicked.connect(self._on_del_layer)
+		self.btn_extract_gen = QtWidgets.QPushButton("批量生成到当前层")
+		self.btn_extract_gen.setProperty("tone", "primary")
 		self.btn_extract_gen.clicked.connect(self._on_extract_and_build_current)
-		self.btn_rebuild_cur.clicked.connect(self._on_rebuild_current_from_curves)
-		self.btn_rebuild_all.clicked.connect(self._on_rebuild_all)
+		src_lay.addWidget(self.btn_extract_gen)
+		return src_box
 
-		for b in (
-			self.btn_add_layer,
-			self.btn_dup_layer,
-			self.btn_del_layer,
-			self.btn_extract_gen,
-			self.btn_rebuild_cur,
-			self.btn_rebuild_all,
-		):
-			btn_col.addWidget(b)
-		btn_col.addStretch(1)
-		lyr_lay.addLayout(btn_col)
-		lyr_outer.addLayout(lyr_lay, 1)
-
-		# Phase 4 图层显隐/冻结/着色模式与视口透明排序快捷栏
-		vis_row = QtWidgets.QHBoxLayout()
-		self.btn_vis_all = QtWidgets.QPushButton("显示全层")
-		self.btn_vis_crv = QtWidgets.QPushButton("仅曲线")
-		self.btn_vis_geo = QtWidgets.QPushButton("仅发片")
-		self.btn_vis_hide = QtWidgets.QPushButton("隐藏层")
-		self.btn_vis_freeze = QtWidgets.QPushButton("冻结发片")
-		self.btn_vis_freeze.setCheckable(True)
-		self.btn_color_mode = QtWidgets.QPushButton("图层着色模式")
-		self.btn_color_mode.setCheckable(True)
-		self.cmb_vp_trans = QtWidgets.QComboBox()
-		self.cmb_vp_trans.addItem("视口透明: 深度剥离 (推荐)", "depth_peeling")
-		self.cmb_vp_trans.addItem("视口透明: 对象排序", "object_sorting")
-		self.cmb_vp_trans.addItem("视口透明: Alpha 硬切", "alpha_cut")
-		self.cmb_vp_trans.addItem("视口透明: 简单快速", "simple")
-
-		self.btn_vis_all.clicked.connect(lambda: self._on_set_layer_display(show_cards=True, show_curves=True))
-		self.btn_vis_crv.clicked.connect(lambda: self._on_set_layer_display(show_cards=False, show_curves=True))
-		self.btn_vis_geo.clicked.connect(lambda: self._on_set_layer_display(show_cards=True, show_curves=False))
-		self.btn_vis_hide.clicked.connect(lambda: self._on_set_layer_display(show_cards=False, show_curves=False))
-		self.btn_vis_freeze.toggled.connect(lambda chk: self._on_set_layer_display(frozen=chk))
-		self.btn_color_mode.toggled.connect(self._on_toggle_color_mode)
-		self.cmb_vp_trans.currentIndexChanged.connect(self._on_viewport_transparency_changed)
-
-		for b in (self.btn_vis_all, self.btn_vis_crv, self.btn_vis_geo, self.btn_vis_hide, self.btn_vis_freeze, self.btn_color_mode):
-			vis_row.addWidget(b)
-		vis_row.addWidget(self.cmb_vp_trans)
-		lyr_outer.addLayout(vis_row)
-		lay.addWidget(lyr_box, 1)
-		return w
-
-	# ---------------- Tab 2 (图层批量形态 + Phase 2 单卡实时精修与曲线工具) ----------------
 	def _build_tab_geometry(self):
 		container = QtWidgets.QWidget()
 		c_lay = QtWidgets.QVBoxLayout(container)
 		c_lay.setContentsMargins(4, 4, 4, 4)
 
-		self.sub_tabs_geo = QtWidgets.QTabWidget()
-		self.sub_tabs_geo.addTab(self._build_subtab_single_card_refine(), "单卡精修与曲线工具 (实时热更新)")
-		self.sub_tabs_geo.addTab(self._build_subtab_layer_geometry(), "图层批量形态参数")
+		self.sub_tabs_geo = ui.Tabs(secondary=True)
+		self.sub_tabs_geo.addTab(ui.scroll(self._build_subtab_single_card_refine()), "单卡与笔刷")
+		self.sub_tabs_geo.addTab(self._build_subtab_layer_geometry(), "整层形态")
+		self.sub_tabs_geo.addTab(self._build_guide_tools(), "引导线与绑定")
+		self.sub_tabs_geo.addTab(self._build_surface_tools(), "贴合与分壳")
 		c_lay.addWidget(self.sub_tabs_geo, 1)
 		return container
 
+	def _action_button(self, label, action):
+		button = QtWidgets.QPushButton(label)
+		button.clicked.connect(lambda: self._run_guide_action(action))
+		return button
+
+	@staticmethod
+	def _number(label, maximum, value, suffix="", minimum=0, decimals=0):
+		spin = QtWidgets.QDoubleSpinBox() if decimals else QtWidgets.QSpinBox()
+		if decimals:
+			spin.setDecimals(decimals)
+			spin.setSingleStep(0.05)
+		spin.setRange(minimum, maximum)
+		spin.setValue(value)
+		spin.setPrefix(label + "  ")
+		spin.setSuffix(suffix)
+		return spin
+
+	def _build_guide_tools(self):
+		w, lay = ui.page()
+
+		def section(title, rows, hint=""):
+			box = QtWidgets.QGroupBox(title)
+			stack = QtWidgets.QVBoxLayout(box)
+			if hint:
+				stack.addWidget(ui.label(hint, wrap=True))
+			items = [self._action_button(*item) if isinstance(item, tuple) else item for row in rows for item in row]
+			stack.addWidget(ui.ActionGrid(items))
+			lay.addWidget(box)
+
+		self.sp_edit_count = self._number("目标 CV 数", 128, 6, minimum=2)
+		self.sp_copy_offset = self._number("沿 X 偏移", 100., 0., " cm", -100., 2)
+		self.sp_pick_count = self._number("端点数", 128, 1, minimum=1)
+		self.sp_pick_ratio = self._number("保留", 100, 50, " %")
+		section("多级绑定", [
+			[("选上级主控", "parent"), ("选顶层主控", "top"), ("选直接下级", "children"), ("选整束引导线", "leaves")],
+			[("绑定主控线", "bind"), ("解绑并恢复原形", "restore"), ("解包保留变形", "unpack"), ("提取独立曲线", "extract")],
+		], "同层主控可再次成束。先解除最外层，再调整下级或单张发片。")
+		section("复制、重建与选择", [
+			[self.sp_copy_offset, ("独立复制发片", "duplicate"), self.sp_edit_count, ("重建选中引导线", "rebuild")],
+			[self.sp_pick_count, ("选发根 CV", "root"), ("选发梢 CV", "tip"), ("反转根梢", "reverse")],
+			[("锁根", "lock"), ("解锁根部", "unlock"), ("冻结单卡", "freeze"), ("解冻单卡", "thaw")],
+		])
+		self.sp_edit_seed = self._number("随机种子", 999999, 101)
+		self.sp_jitter = self._number("控制点 ±", 10., .05, " cm", decimals=3)
+		self.sp_edit_width = self._number("宽度 ±", 90, 10, " %")
+		self.sp_edit_twist = self._number("扭转 ±", 180, 8, " °")
+		self.sp_edit_length = self._number("长度 ±", 90, 5, " %")
+		self.sp_edit_rotation = [self._number(f"旋转 {axis} ±", 180, 0, " °") for axis in "XYZ"]
+		self.sp_edit_arch = self._number("拱高 ±", 100, 0, " %")
+		self.cb_pin_tip = QtWidgets.QCheckBox("保持发梢位置")
+		section("随机变化", [
+			[self.sp_edit_seed, self.sp_pick_ratio, ("随机筛选", "random_select"), self.cb_pin_tip],
+			[self.sp_jitter, self.sp_edit_width, self.sp_edit_twist, self.sp_edit_length],
+			[*self.sp_edit_rotation, self.sp_edit_arch],
+		])
+		lay.addWidget(self._action_button("对选中发片应用随机变化", "random"))
+		self.cmb_warp_axis = QtWidgets.QComboBox()
+		self.cmb_warp_axis.addItems(["自动长轴", "X 轴", "Y 轴", "Z 轴"])
+		self.cb_warp_flip = QtWidgets.QCheckBox("反向")
+		section("沿曲线变形", [
+			[self.cmb_warp_axis, self.cb_warp_flip, ("沿曲线绑定副本", "warp"), ("烘焙独立网格", "bake_warp")],
+		], "选中一个网格和一条曲线，在副本上创建变形。")
+		self.cmb_transfer = QtWidgets.QComboBox()
+		for title, keys in (("只传递 UV", ("uv_slot_index", "flip_u")),
+							("只传递宽度与拱高", ("width_scale", "arch_scale")),
+							("只传递扭转与倾角", ("twist_offset_deg", "twist_tip_offset_deg", "tilt_offset_deg"))):
+			self.cmb_transfer.addItem(title, keys)
+		section("单卡属性传递", [
+			[("复制选中卡参数", "copy"), self.cmb_transfer, ("粘贴所选属性", "transfer")],
+		])
+		lay.addWidget(self._action_button("注册 Maya 热键编辑器命令（不占用按键）", "hotkeys"))
+		lay.addStretch()
+		return ui.scroll(w)
+
+	def _build_surface_tools(self):
+		w, lay = ui.page()
+		surface = QtWidgets.QGroupBox("根部贴合与厚度")
+		s_lay = QtWidgets.QVBoxLayout(surface)
+		self.sp_contact = self._number("根部贴合", 1., 0., decimals=2)
+		self.sp_falloff = self._number("影响范围", 1., .2, minimum=.01, decimals=2)
+		self.sp_thickness = self._number("厚度", 1., 0., " cm", decimals=3)
+		self.sp_braid_count = self._number("编发股数", 5, 3, minimum=2)
+		s_lay.addWidget(ui.ActionGrid([self.sp_contact, self.sp_falloff, self.sp_thickness, self.sp_braid_count], threshold=660))
+		s_lay.addWidget(ui.label("贴合需拾取头皮。厚度为 0 时保持单面，管状截面不加厚。", wrap=True))
+		lay.addWidget(surface)
+		self.ramp_spacing = ProceduralRampWidget(default_points=[[0., 0.], [1., 1.]], y_min=0., y_max=1.,
+			title_label="纵向 UV 间距 · 双击加点，保持递增")
+		lay.addWidget(self.ramp_spacing)
+		box = QtWidgets.QGroupBox("分壳 UV")
+		box_lay = QtWidgets.QVBoxLayout(box)
+		box_lay.addWidget(ui.label("十字片、编发和自定义截面可分别指定槽位。0 跟随单卡。", wrap=True))
+		columns = [QtWidgets.QVBoxLayout(), QtWidgets.QVBoxLayout()]
+		box_lay.addWidget(ui.AdaptiveRow(*columns, width=415))
+		self.shell_controls = []
+		for i in range(10):
+			slot = self._number(f"壳 {i + 1}  槽", 999, 0)
+			slot.setSpecialValueText(f"壳 {i + 1}  跟随")
+			flip = QtWidgets.QCheckBox("反向 U")
+			self.shell_controls.append((slot, flip))
+			columns[i // 5].addLayout(ui.row((slot, 1), flip))
+		lay.addWidget(box)
+		templates = QtWidgets.QGroupBox("场景形态模板")
+		row = QtWidgets.QHBoxLayout(templates)
+		self.cmb_templates = QtWidgets.QComboBox()
+		self.cmb_templates.setEditable(True)
+		self.cmb_templates.addItems(sorted(mayaio._get_json_attr(mayaio.ROOT_GROUP_NAME, "zionShapeTemplates") or {}))
+		self.cmb_templates.setMinimumWidth(75)
+		self.cmb_templates.lineEdit().setPlaceholderText("输入模板名")
+		row.addWidget(self.cmb_templates, 1)
+		row.addWidget(self._action_button("保存模板", "save_template"))
+		row.addWidget(self._action_button("载入到面板", "load_template"))
+		lay.addWidget(templates)
+		self.btn_apply_surface = QtWidgets.QPushButton("应用参数并重建当前层")
+		self.btn_apply_surface.setProperty("tone", "primary")
+		self.btn_apply_surface.clicked.connect(self._on_rebuild_current_from_curves)
+		self.btn_apply_surface.setMinimumHeight(32)
+		lay.addStretch(1)
+		return ui.with_actions(w, self.btn_apply_surface)
+
+	def _shape_template(self, save):
+		key = self.cmb_templates.currentText().strip()
+		if not key:
+			raise ValueError("请输入或选择模板名。")
+		cfg = self._current_layer()
+		root = mayaio.ROOT_GROUP_NAME
+		templates = mayaio._get_json_attr(root, "zionShapeTemplates") or {}
+		if save:
+			self._save_ui_to_current_layer()
+			data = cfg.to_dict()
+			for field in ("name", "role", "source_kind", "layer_depth", "sample_ratio", "max_strands",
+						  "min_root_spacing_cm", "enable_clumping", "clump_count"):
+				data.pop(field, None)
+			templates[key] = data
+			mayaio._set_json_attr(mayaio._ensure_group(root), "zionShapeTemplates", templates)
+			if self.cmb_templates.findText(key) < 0:
+				self.cmb_templates.addItem(key)
+			self.lbl_status.setText(f"已保存场景模板「{key}」。")
+		else:
+			if key not in templates:
+				raise ValueError("场景中没有该模板。")
+			data = cfg.to_dict()
+			data.update(templates[key])
+			self.layers[self.current_layer_idx] = core.CardLayerConfig.from_dict(data)
+			self._load_layer_to_ui()
+			self.lbl_status.setText(f"已载入「{key}」，点击应用后生效。")
+
+	def _run_guide_action(self, action):
+		try:
+			cfg = self._current_layer()
+			opts = dict(scalp_mesh=self.le_scalp.text().strip() or None,
+						proxy_mesh=self.le_proxy.text().strip() or None, proxy_normal_blend=self.sp_proxy_blend.value())
+			if action == "hotkeys":
+				register_hair_commands()
+				self.lbl_status.setText("已注册命令。在 Maya 热键编辑器的 Zion Hair Cards 分类中指定快捷键。")
+				return
+			if action in ("save_template", "load_template"):
+				return self._shape_template(action == "save_template")
+			if action in ("combine", "bake"):
+				self._live_sync.flush()
+				layers = mayaio.list_scene_layers()
+				if action == "bake":
+					layers = [l for l in layers if l["config"].name == cfg.name]
+				out = edit.combine_layers(layers)
+				self.lbl_status.setText(f"已合并 {len(layers)} 个图层为独立网格 {out}。")
+				return
+			if action in ("warp", "bake_warp"):
+				out = edit.warp_mesh_copy(axis=self.cmb_warp_axis.currentIndex()+1, flip=self.cb_warp_flip.isChecked()) if action == "warp" else edit.bake_warp_copy()
+				self.lbl_status.setText(f"已生成 {out}，原对象保留。")
+				return
+			if action == "extract":
+				group = edit.extract_guides()
+				self.lbl_status.setText(f"已提取独立引导线至 {group}。")
+				return
+			if action == "copy":
+				return self._on_copy_card_override()
+			if action == "transfer":
+				if not self._override_clipboard:
+					raise RuntimeError("请先复制单卡参数。")
+				return self._apply_single_card_override_patch({k: self._uv_clipboard[k] for k in self.cmb_transfer.currentData()})
+			if action in ("root", "tip", "random_select"):
+				edit.select_guides("random" if action == "random_select" else action, count=self.sp_pick_count.value(),
+								   percent=self.sp_pick_ratio.value(), seed=self.sp_edit_seed.value())
+				return
+			if action in ("parent", "top", "children", "leaves"):
+				selected = edit.select_bundle(action)
+				self.lbl_status.setText(f"已选中 {len(selected)} 条曲线。")
+				return
+			if action == "heal":
+				edit.heal_layer(cfg.name, self.uv_slots, **opts)
+				msg = f"已从引导线修复「{cfg.name}」。"
+			elif action == "bind":
+				if edit.bundle_layer_name() != cfg.name:
+					raise RuntimeError("请先切换至选中发片所在图层。")
+				ctrl = edit.bind_guides(count=self.sp_edit_count.value())
+				msg = f"已绑定至 {ctrl}。拖动主控 CV 调整整束，也可选中它与其他束继续绑定。"
+			elif action in ("unpack", "restore"):
+				released = edit.release_bundle(restore=action == "restore")
+				for b in mayaio.resolve_selected_cards_and_curves():
+					config = b["layer"]["config"]
+					mayaio.update_cards_inplace(config.name, b["card_indices"], config, self.uv_slots, **opts)
+				msg = f"已解除最外一级控制，涉及 {len(released)} 条引导线。"
+			else:
+				done = edit.edit_guides(action, self.uv_slots, count=self.sp_edit_count.value(),
+					offset=self.sp_copy_offset.value(), seed=self.sp_edit_seed.value(),
+					width=self.sp_edit_width.value() / 100., twist=self.sp_edit_twist.value(),
+					jitter=self.sp_jitter.value(), length=self.sp_edit_length.value() / 100.,
+					rotation=tuple(sp.value() for sp in self.sp_edit_rotation), arch=self.sp_edit_arch.value() / 100.,
+					pin_tip=self.cb_pin_tip.isChecked(), **opts)
+				msg = f"已处理 {len(done)} 条引导线。"
+			self._lod_meshes = {}
+			self._refresh_layer_list()
+			self._update_hud_stats()
+			self.lbl_status.setText(msg)
+		except Exception as exc:
+			self.lbl_status.setText(str(exc))
+			cmds.warning(str(exc))
+
 	def _build_subtab_single_card_refine(self):
-		w = QtWidgets.QWidget()
-		lay = QtWidgets.QVBoxLayout(w)
-		lay.setSpacing(6)
-
-		# 2.0 Phase 3: 视口交互笔刷与 VP2 X-Ray 叠加高亮
-		brush_box = QtWidgets.QGroupBox("0. 视口交互笔刷与 VP2 X-Ray 高亮（纯 Python 插件，按住 B+左键调雕刻半径）")
+		w, lay = ui.page()
+		brush_box = QtWidgets.QGroupBox("视口笔刷")
 		br_lay = QtWidgets.QVBoxLayout(brush_box)
-
-		br_btn_row = QtWidgets.QHBoxLayout()
-		self.btn_brush_place = QtWidgets.QPushButton("头皮直绘发片")
-		self.btn_brush_sculpt = QtWidgets.QPushButton("曲线雕刻笔刷 (B调径)")
-		self.btn_brush_twist = QtWidgets.QPushButton("拖拽调扭转/宽度")
+		self.btn_brush_place = QtWidgets.QPushButton("直绘")
+		self.btn_brush_sculpt = QtWidgets.QPushButton("雕刻")
+		self.btn_brush_twist = QtWidgets.QPushButton("扭转 / 宽度")
 		self.btn_brush_exit = QtWidgets.QPushButton("退出笔刷")
-		self.btn_xray_toggle = QtWidgets.QPushButton("X-Ray 曲线置顶")
+		self.btn_xray_toggle = QtWidgets.QPushButton("曲线置顶")
 		for b in (self.btn_brush_place, self.btn_brush_sculpt, self.btn_brush_twist, self.btn_xray_toggle):
 			b.setCheckable(True)
 
@@ -1157,11 +1563,13 @@ class ZionHairCardWindow(QtWidgets.QDialog):
 		self.btn_brush_exit.clicked.connect(lambda: self._on_activate_brush("select"))
 		self.btn_xray_toggle.toggled.connect(self._on_toggle_xray_overlay)
 
-		for b in (self.btn_brush_place, self.btn_brush_sculpt, self.btn_brush_twist, self.btn_brush_exit, self.btn_xray_toggle):
-			br_btn_row.addWidget(b)
-		br_lay.addLayout(br_btn_row)
-
-		br_opt_row = QtWidgets.QHBoxLayout()
+		br_lay.addLayout(ui.grid([self.btn_brush_place, self.btn_brush_sculpt, self.btn_brush_twist, self.btn_brush_exit], 4))
+		self.cmb_sculpt_mode = QtWidgets.QComboBox()
+		for label, key in (("梳理", "sculpt"), ("整束移动", "move"), ("平滑", "smooth"), ("刷选", "select"), ("推拉", "pull"),
+						   ("缩放", "scale"), ("沿梢伸缩", "extend"), ("剪短", "cut")):
+			self.cmb_sculpt_mode.addItem(label, key)
+		self.cmb_sculpt_mode.setToolTip("水平拖动可缩放、沿梢伸缩或剪短。推拉时上下拖动。刷选时 Ctrl 减选。")
+		self.cmb_sculpt_mode.currentIndexChanged.connect(self._sync_brush_options_if_loaded)
 		self.sp_brush_radius = QtWidgets.QDoubleSpinBox()
 		self.sp_brush_radius.setRange(10.0, 400.0)
 		self.sp_brush_radius.setDecimals(0)
@@ -1182,17 +1590,14 @@ class ZionHairCardWindow(QtWidgets.QDialog):
 		self.sp_brush_freeze_root = QtWidgets.QSpinBox()
 		self.sp_brush_freeze_root.setRange(0, 3)
 		self.sp_brush_freeze_root.setValue(1)
-		self.sp_brush_freeze_root.setPrefix("冻根:")
 
 		self.sp_brush_freeze_tip = QtWidgets.QSpinBox()
 		self.sp_brush_freeze_tip.setRange(0, 3)
 		self.sp_brush_freeze_tip.setValue(0)
-		self.sp_brush_freeze_tip.setPrefix("冻梢:")
 
 		self.sp_place_cvs = QtWidgets.QSpinBox()
 		self.sp_place_cvs.setRange(3, 12)
 		self.sp_place_cvs.setValue(6)
-		self.sp_place_cvs.setPrefix("直绘CV:")
 
 		for ctrl in (
 			self.sp_brush_radius,
@@ -1205,53 +1610,34 @@ class ZionHairCardWindow(QtWidgets.QDialog):
 		self.cb_brush_lock_len.toggled.connect(self._sync_brush_options_if_loaded)
 		self.cb_brush_backstop.toggled.connect(self._sync_brush_options_if_loaded)
 
-		br_opt_row.addWidget(QtWidgets.QLabel("半径:"))
-		br_opt_row.addWidget(self.sp_brush_radius)
-		br_opt_row.addWidget(QtWidgets.QLabel("力度:"))
-		br_opt_row.addWidget(self.sp_brush_strength)
-		br_opt_row.addWidget(self.cb_brush_lock_len)
-		br_opt_row.addWidget(self.cb_brush_backstop)
-		br_opt_row.addWidget(self.sp_brush_freeze_root)
-		br_opt_row.addWidget(self.sp_brush_freeze_tip)
-		br_opt_row.addWidget(self.sp_place_cvs)
-		br_lay.addLayout(br_opt_row)
+		self.sp_brush_freeze_root.setPrefix("冻根  ")
+		self.sp_brush_freeze_tip.setPrefix("冻梢  ")
+		self.sp_place_cvs.setPrefix("直绘 CV  ")
+		br_lay.addLayout(ui.row("雕刻模式", (self.cmb_sculpt_mode, 1), self.btn_xray_toggle))
+		br_lay.addLayout(ui.row("半径", (self.sp_brush_radius, 1), "力度", (self.sp_brush_strength, 1)))
+		br_lay.addWidget(ui.AdaptiveRow(ui.row(self.sp_brush_freeze_root, self.sp_brush_freeze_tip, self.sp_place_cvs),
+			ui.row(self.cb_brush_lock_len, self.cb_brush_backstop), 555, (3, 2)))
+		br_lay.addWidget(ui.label("雕刻时按 B 拖动调半径。扭转时按 Shift 调宽度，按 Ctrl 调发梢。", wrap=True))
 		lay.addWidget(brush_box)
 
-		# 2A. 单卡级覆写与 60fps 局部顶点切片热更新
-		ov_box = QtWidgets.QGroupBox("1. 单卡级参数覆写与局部热更新（无需重整层，单卡 < 2ms 原地刷新）")
+		ov_box = QtWidgets.QGroupBox("选中发片")
 		ov_lay = QtWidgets.QVBoxLayout(ov_box)
 
-		top_row = QtWidgets.QHBoxLayout()
-		self.btn_read_card_ov = QtWidgets.QPushButton("读取选中单卡覆写")
+		self.btn_read_card_ov = QtWidgets.QPushButton("读取选中")
 		self.btn_read_card_ov.clicked.connect(self._on_read_selected_card_override)
 
-		self.btn_live_sync = QtWidgets.QPushButton("视口 CV 实时联动: 关闭")
-		self.btn_live_sync.setCheckable(True)
-		self.btn_live_sync.setToolTip("开启后，在视口中用移动工具拖拽当前层曲线 CV，发片将 60fps 实时跟随变形")
-		self.btn_live_sync.toggled.connect(self._on_toggle_live_sync)
-
-		self.btn_orient_normal = QtWidgets.QPushButton("一键对齐头皮法线")
-		self.btn_orient_normal.setStyleSheet("font-weight: bold; background-color: #2d6a4f; color: white;")
+		self.btn_orient_normal = QtWidgets.QPushButton("对齐头皮")
 		self.btn_orient_normal.clicked.connect(self._on_orient_cards_to_scalp)
 
-		self.btn_copy_ov = QtWidgets.QPushButton("复制覆写")
-		self.btn_paste_ov = QtWidgets.QPushButton("粘贴覆写")
+		self.btn_copy_ov = QtWidgets.QPushButton("复制参数")
+		self.btn_paste_ov = QtWidgets.QPushButton("粘贴参数")
 		self.btn_reset_ov = QtWidgets.QPushButton("重置选中")
 		self.btn_copy_ov.clicked.connect(self._on_copy_card_override)
 		self.btn_paste_ov.clicked.connect(self._on_paste_card_override)
 		self.btn_reset_ov.clicked.connect(self._on_reset_card_override)
 
-		for b in (
-			self.btn_read_card_ov,
-			self.btn_live_sync,
-			self.btn_orient_normal,
-			self.btn_copy_ov,
-			self.btn_paste_ov,
-			self.btn_reset_ov,
-		):
-			top_row.addWidget(b)
-		ov_lay.addLayout(top_row)
-
+		ov_lay.addWidget(ui.ActionGrid([self.btn_read_card_ov, self.btn_orient_normal, self.btn_copy_ov,
+			self.btn_paste_ov, self.btn_reset_ov], wide=5, narrow=3, threshold=400))
 		grid = QtWidgets.QGridLayout()
 
 		def _add_slider_spin(row_i, label, key, s_min, s_max, scale, decimals, suffix, default_val):
@@ -1288,22 +1674,22 @@ class ZionHairCardWindow(QtWidgets.QDialog):
 			grid.addWidget(sp, row_i, 2)
 			return sld, sp
 
-		self.sld_ov_width, self.sp_ov_width = _add_slider_spin(0, "单卡宽度倍率:", "width_scale", 20, 300, 100.0, 2, " x", 1.0)
-		self.sld_ov_twist, self.sp_ov_twist = _add_slider_spin(1, "单卡扭转偏移:", "twist_offset_deg", -180, 180, 1.0, 1, " °", 0.0)
-		self.sld_ov_twist_tip, self.sp_ov_twist_tip = _add_slider_spin(2, "发梢追加扭转:", "twist_tip_offset_deg", -180, 180, 1.0, 1, " °", 0.0)
-		self.sld_ov_tilt, self.sp_ov_tilt = _add_slider_spin(3, "单卡法线倾角:", "tilt_offset_deg", -45, 45, 1.0, 1, " °", 0.0)
-		self.sld_ov_arch, self.sp_ov_arch = _add_slider_spin(4, "单卡拱高倍率:", "arch_scale", 0, 300, 100.0, 2, " x", 1.0)
+		self.sld_ov_width, self.sp_ov_width = _add_slider_spin(0, "宽度倍率", "width_scale", 5, 500, 100.0, 2, " x", 1.0)
+		self.sld_ov_twist, self.sp_ov_twist = _add_slider_spin(1, "整体扭转", "twist_offset_deg", -180, 180, 1.0, 1, " °", 0.0)
+		self.sld_ov_twist_tip, self.sp_ov_twist_tip = _add_slider_spin(2, "发梢扭转", "twist_tip_offset_deg", -180, 180, 1.0, 1, " °", 0.0)
+		self.sld_ov_tilt, self.sp_ov_tilt = _add_slider_spin(3, "法线倾角", "tilt_offset_deg", -45, 45, 1.0, 1, " °", 0.0)
+		self.sld_ov_arch, self.sp_ov_arch = _add_slider_spin(4, "拱高倍率", "arch_scale", 0, 300, 100.0, 2, " x", 1.0)
 
 		uv_ov_row = QtWidgets.QHBoxLayout()
 		self.cmb_ov_uv_slot = QtWidgets.QComboBox()
 		self.cmb_ov_uv_slot.currentIndexChanged.connect(self._on_ov_uv_slot_changed)
 		self.cmb_ov_flip_u = QtWidgets.QComboBox()
-		self.cmb_ov_flip_u.addItem("水平镜像: 跟随图层", None)
-		self.cmb_ov_flip_u.addItem("强制正向", False)
-		self.cmb_ov_flip_u.addItem("强制水平镜像", True)
+		self.cmb_ov_flip_u.addItem("镜像跟随图层", None)
+		self.cmb_ov_flip_u.addItem("正向", False)
+		self.cmb_ov_flip_u.addItem("水平镜像", True)
 		self.cmb_ov_flip_u.currentIndexChanged.connect(self._on_ov_flip_u_changed)
 
-		uv_ov_row.addWidget(QtWidgets.QLabel("单卡 UV 槽位:"))
+		uv_ov_row.addWidget(QtWidgets.QLabel("UV 槽位"))
 		uv_ov_row.addWidget(self.cmb_ov_uv_slot, 1)
 		uv_ov_row.addWidget(self.cmb_ov_flip_u, 1)
 
@@ -1312,7 +1698,7 @@ class ZionHairCardWindow(QtWidgets.QDialog):
 		lay.addWidget(ov_box)
 
 		# 2B. 曲线间插值补片 (Fill / Fill Plus + 头皮防穿插)
-		fill_box = QtWidgets.QGroupBox("2. 曲线间插值补片 (Fill / Fill Plus + 头皮防穿插外推)")
+		fill_box = QtWidgets.QGroupBox("曲线间补片")
 		f_lay = QtWidgets.QGridLayout(fill_box)
 
 		self.sp_fill_count = QtWidgets.QSpinBox()
@@ -1320,10 +1706,10 @@ class ZionHairCardWindow(QtWidgets.QDialog):
 		self.sp_fill_count.setValue(3)
 
 		self.cmb_fill_mode = QtWidgets.QComboBox()
-		self.cmb_fill_mode.addItem("顺序链式 Fill (2+ 曲线按选择顺序)", "chain")
-		self.cmb_fill_mode.addItem("空间体积 Fill Plus (3+ 曲线免排序)", "volume")
+		self.cmb_fill_mode.addItem("顺序 · 至少 2 条", "chain")
+		self.cmb_fill_mode.addItem("空间 · 至少 3 条", "volume")
 
-		self.cb_fill_collide = QtWidgets.QCheckBox("头皮防穿插外推")
+		self.cb_fill_collide = QtWidgets.QCheckBox("头皮避碰")
 		self.cb_fill_collide.setChecked(True)
 		self.sp_fill_offset = QtWidgets.QDoubleSpinBox()
 		self.sp_fill_offset.setRange(0.0, 2.0)
@@ -1331,38 +1717,30 @@ class ZionHairCardWindow(QtWidgets.QDialog):
 		self.sp_fill_offset.setSingleStep(0.05)
 		self.sp_fill_offset.setSuffix(" cm")
 		self.sp_fill_offset.setValue(0.15)
-		self.cb_fill_blend_ov = QtWidgets.QCheckBox("混合两端单卡覆写")
+		self.cb_fill_collide.toggled.connect(self.sp_fill_offset.setEnabled)
+		self.sp_fill_offset.valueChanged.connect(self._sync_brush_options_if_loaded)
+		self.cb_fill_blend_ov = QtWidgets.QCheckBox("混合两端参数")
 		self.cb_fill_blend_ov.setChecked(True)
 
-		self.btn_fill_cards = QtWidgets.QPushButton("曲线间插值补片 (弹窗实时调数)")
-		self.btn_fill_cards.setStyleSheet("font-weight: bold; background-color: #2d6a4f; color: white; padding: 6px;")
+		self.btn_fill_cards = QtWidgets.QPushButton("预览补片")
 		self.btn_fill_cards.clicked.connect(self._on_open_fill_popup)
-
-		f_lay.addWidget(QtWidgets.QLabel("补片数:"), 0, 0)
-		f_lay.addWidget(self.sp_fill_count, 0, 1)
-		f_lay.addWidget(QtWidgets.QLabel("模式:"), 0, 2)
-		f_lay.addWidget(self.cmb_fill_mode, 0, 3, 1, 2)
-		f_lay.addWidget(self.cb_fill_collide, 1, 0, 1, 2)
-		f_lay.addWidget(self.sp_fill_offset, 1, 2)
-		f_lay.addWidget(self.cb_fill_blend_ov, 1, 3)
-		f_lay.addWidget(self.btn_fill_cards, 1, 4)
+		f_lay.addLayout(ui.row("数量", self.sp_fill_count, (self.cmb_fill_mode, 1), self.btn_fill_cards), 0, 0)
+		f_lay.addLayout(ui.row(self.cb_fill_collide, self.sp_fill_offset, self.cb_fill_blend_ov), 1, 0)
 		lay.addWidget(fill_box)
+		crv_box = QtWidgets.QGroupBox("曲线修整")
+		crv_lay = QtWidgets.QVBoxLayout(crv_box)
 
-		# 2C. 高频曲线精修工具集
-		crv_box = QtWidgets.QGroupBox("3. 高频曲线精修工具集（就地修改 CV 并原地热更新发片）")
-		crv_lay = QtWidgets.QGridLayout(crv_box)
-
-		self.btn_crv_mirror = QtWidgets.QPushButton("X 轴镜像复制")
+		self.btn_crv_mirror = QtWidgets.QPushButton("镜像复制 X")
 		self.btn_crv_extend = QtWidgets.QPushButton("延长发梢 (+15%)")
 		self.btn_crv_reduce = QtWidgets.QPushButton("缩短发梢 (-15%)")
-		self.btn_crv_smooth = QtWidgets.QPushButton("平滑曲线 (锁发根)")
-		self.btn_crv_fix_root = QtWidgets.QPushButton("修正发根朝向头皮")
-		self.btn_edge_to_crv = QtWidgets.QPushButton("选中多边形边 → 曲线发片")
+		self.btn_crv_smooth = QtWidgets.QPushButton("锁根平滑")
+		self.btn_crv_fix_root = QtWidgets.QPushButton("修正发根朝向")
+		self.btn_edge_to_crv = QtWidgets.QPushButton("多边形边转发片")
 
 		self.sp_smooth_pin_root = QtWidgets.QSpinBox()
 		self.sp_smooth_pin_root.setRange(0, 3)
 		self.sp_smooth_pin_root.setValue(1)
-		self.sp_smooth_pin_root.setPrefix("锁根 CV: ")
+		self.sp_smooth_pin_root.setPrefix("锁根 CV  ")
 
 		self.btn_crv_mirror.clicked.connect(self._on_mirror_selected_curves)
 		self.btn_crv_extend.clicked.connect(lambda: self._on_modify_curves("extend"))
@@ -1371,32 +1749,33 @@ class ZionHairCardWindow(QtWidgets.QDialog):
 		self.btn_crv_fix_root.clicked.connect(lambda: self._on_modify_curves("fix_root_to_scalp"))
 		self.btn_edge_to_crv.clicked.connect(self._on_edges_to_layer_curves)
 
-		crv_lay.addWidget(self.btn_crv_mirror, 0, 0)
-		crv_lay.addWidget(self.btn_crv_extend, 0, 1)
-		crv_lay.addWidget(self.btn_crv_reduce, 0, 2)
-		crv_lay.addWidget(self.btn_crv_smooth, 0, 3)
-		crv_lay.addWidget(self.btn_crv_fix_root, 1, 0, 1, 2)
-		crv_lay.addWidget(self.btn_edge_to_crv, 1, 2)
-		crv_lay.addWidget(self.sp_smooth_pin_root, 1, 3)
+		crv_lay.addWidget(ui.ActionGrid([self.btn_crv_mirror, self.btn_crv_fix_root,
+			self.btn_crv_extend, self.btn_crv_reduce, self.btn_crv_smooth, self.sp_smooth_pin_root,
+			self.btn_edge_to_crv, self._source_curve_button()]))
 		lay.addWidget(crv_box)
 		lay.addStretch(1)
 		return w
 
-	def _build_subtab_layer_geometry(self):
-		w = QtWidgets.QWidget()
-		lay = QtWidgets.QVBoxLayout(w)
+	def _source_curve_button(self):
+		self.btn_sel_src_crv = QtWidgets.QPushButton("反选引导线")
+		self.btn_sel_src_crv.clicked.connect(lambda: mayaio.select_source_curves_from_selection())
+		return self.btn_sel_src_crv
 
-		geo_box = QtWidgets.QGroupBox("截面拓扑、动态长度细分与曲率防自交校正（Phase 4 升级）")
+	def _build_subtab_layer_geometry(self):
+		w, lay = ui.page()
+
+		geo_box = QtWidgets.QGroupBox("截面与分段")
 		g_lay = QtWidgets.QGridLayout(geo_box)
+		g_lay.setContentsMargins(6, 6, 6, 6)
 
 		self.cmb_profile = QtWidgets.QComboBox()
-		self.cmb_profile.addItem("V-Arc 折弧 (MetaHuman 推荐)", "v_arc")
-		self.cmb_profile.addItem("U-Arc 圆弧 (4列立体)", "u_arc")
-		self.cmb_profile.addItem("Flat 平面 (碎发/极低模)", "flat")
-		self.cmb_profile.addItem("Cross 十字交叉 (蓬松体积)", "cross")
-		self.cmb_profile.addItem("Tube 封闭管状 (立体束)", "tube")
-		self.cmb_profile.addItem("Braid 三股麻花辫", "braid")
-		self.cmb_profile.addItem("Custom 自定义 2D 截面", "custom")
+		self.cmb_profile.addItem("V-Arc 折弧", "v_arc")
+		self.cmb_profile.addItem("U-Arc 圆弧", "u_arc")
+		self.cmb_profile.addItem("Flat 平面", "flat")
+		self.cmb_profile.addItem("Cross 十字片", "cross")
+		self.cmb_profile.addItem("Tube 管状", "tube")
+		self.cmb_profile.addItem("Braid 编发", "braid")
+		self.cmb_profile.addItem("自定义截面", "custom")
 
 		self.sp_arch_depth = QtWidgets.QDoubleSpinBox()
 		self.sp_arch_depth.setRange(0.0, 2.0)
@@ -1421,14 +1800,15 @@ class ZionHairCardWindow(QtWidgets.QDialog):
 		self.btn_edit_custom_profile = QtWidgets.QPushButton("编辑自定义截面...")
 		self.btn_edit_custom_profile.clicked.connect(self._on_edit_custom_profile)
 
-		self.cb_dyn_divs = QtWidgets.QCheckBox("按弧长动态分段 (省面)")
+		self.cb_dyn_divs = QtWidgets.QCheckBox("按弧长")
+		self.cb_dyn_divs.setToolTip("按弧长动态分段，右侧设置每段的目标长度")
 		self.sp_target_seg_cm = QtWidgets.QDoubleSpinBox()
 		self.sp_target_seg_cm.setRange(0.3, 10.0)
 		self.sp_target_seg_cm.setDecimals(2)
 		self.sp_target_seg_cm.setSuffix(" cm")
 		self.sp_target_seg_cm.setValue(2.0)
 
-		self.cb_curv_corr = QtWidgets.QCheckBox("曲率防自交校正")
+		self.cb_curv_corr = QtWidgets.QCheckBox("防自交")
 		self.cb_curv_corr.setChecked(True)
 		self.sp_curv_strength = QtWidgets.QDoubleSpinBox()
 		self.sp_curv_strength.setRange(0.0, 1.0)
@@ -1436,29 +1816,23 @@ class ZionHairCardWindow(QtWidgets.QDialog):
 		self.sp_curv_strength.setSingleStep(0.1)
 		self.sp_curv_strength.setValue(0.65)
 
-		g_lay.addWidget(QtWidgets.QLabel("发片截面:"), 0, 0)
-		g_lay.addWidget(self.cmb_profile, 0, 1)
-		g_lay.addWidget(QtWidgets.QLabel("弧度拱高 (cm):"), 0, 2)
-		g_lay.addWidget(self.sp_arch_depth, 0, 3)
-		g_lay.addWidget(QtWidgets.QLabel("固定分段数:"), 1, 0)
-		g_lay.addWidget(self.sp_len_segs, 1, 1)
-		g_lay.addWidget(QtWidgets.QLabel("曲率自适应 (BendBias):"), 1, 2)
-		g_lay.addWidget(self.sp_bend_bias, 1, 3)
-		g_lay.addWidget(QtWidgets.QLabel("Tube 边数 / 编发圈数:"), 2, 0)
-		tb_row = QtWidgets.QHBoxLayout()
-		tb_row.addWidget(self.sp_tube_sides)
-		tb_row.addWidget(self.sp_braid_turns)
-		g_lay.addLayout(tb_row, 2, 1)
-		g_lay.addWidget(self.btn_edit_custom_profile, 2, 2, 1, 2)
-		g_lay.addWidget(self.cb_dyn_divs, 3, 0)
-		g_lay.addWidget(self.sp_target_seg_cm, 3, 1)
-		g_lay.addWidget(self.cb_curv_corr, 3, 2)
-		g_lay.addWidget(self.sp_curv_strength, 3, 3)
+		g_lay.addLayout(ui.row("截面", (self.cmb_profile, 1), "拱高", self.sp_arch_depth), 0, 0)
+		self.sp_arch_depth.setSuffix(" cm")
+		self.sp_tube_sides.setPrefix("管边数  ")
+		self.sp_braid_turns.setPrefix("编发圈数  ")
+		g_lay.addLayout(ui.row(self.sp_tube_sides, self.sp_braid_turns, self.btn_edit_custom_profile), 1, 0)
+		g_lay.addLayout(ui.grid([ui.row("分段", self.sp_len_segs), ui.row("曲率", self.sp_bend_bias),
+			ui.row(self.cb_dyn_divs, self.sp_target_seg_cm), ui.row(self.cb_curv_corr, self.sp_curv_strength)]), 2, 0)
+		self.cb_dyn_divs.toggled.connect(self.sp_len_segs.setDisabled)
+		self.cb_dyn_divs.toggled.connect(self.sp_target_seg_cm.setEnabled)
+		self.cb_curv_corr.toggled.connect(self.sp_curv_strength.setEnabled)
+		self.sp_target_seg_cm.setEnabled(False)
+		self.cmb_profile.currentIndexChanged.connect(self._update_profile_fields)
+		self._update_profile_fields()
 		lay.addWidget(geo_box)
 
-		w_box = QtWidgets.QGroupBox("宽度 / 扭转多点渐变曲线（双击加点 · 右键删点 · 双击点重置）")
+		w_box = QtWidgets.QGroupBox("宽度与扭转")
 		w_lay = QtWidgets.QVBoxLayout(w_box)
-		w_top = QtWidgets.QHBoxLayout()
 		self.sp_width_cm = QtWidgets.QDoubleSpinBox()
 		self.sp_width_cm.setRange(0.02, 20.0)
 		self.sp_width_cm.setDecimals(3)
@@ -1471,36 +1845,29 @@ class ZionHairCardWindow(QtWidgets.QDialog):
 		self.sp_seed = QtWidgets.QSpinBox()
 		self.sp_seed.setRange(0, 999999)
 
-		w_top.addWidget(QtWidgets.QLabel("基础宽度:"))
-		w_top.addWidget(self.sp_width_cm)
-		w_top.addWidget(QtWidgets.QLabel("宽度随机 (±比例):"))
-		w_top.addWidget(self.sp_width_rand)
-		w_top.addWidget(QtWidgets.QLabel("随机种子:"))
-		w_top.addWidget(self.sp_seed)
-		w_lay.addLayout(w_top)
-
-		ramp_row = QtWidgets.QHBoxLayout()
+		w_lay.addLayout(ui.row("宽度", self.sp_width_cm, "随机 ±", self.sp_width_rand))
+		w_lay.addLayout(ui.row("随机种子", self.sp_seed, 1, ui.label("双击加点，右键删除")))
 		self.ramp_width = ProceduralRampWidget(
 			default_points=[[0.0, 1.0], [0.5, 0.9], [1.0, 0.2]],
 			y_min=0.05,
 			y_max=1.5,
 			line_color=(92, 184, 148),
-			title_label="Width Ramp (宽度曲线)",
+			title_label="宽度曲线",
 		)
 		self.ramp_twist = ProceduralRampWidget(
 			default_points=[[0.0, 0.0], [1.0, 1.0]],
 			y_min=-1.0,
 			y_max=1.5,
 			line_color=(110, 175, 235),
-			title_label="Twist Ramp (扭转分布)",
+			title_label="扭转分布",
 		)
-		ramp_row.addWidget(self.ramp_width, 1)
-		ramp_row.addWidget(self.ramp_twist, 1)
-		w_lay.addLayout(ramp_row)
+		w_lay.addWidget(ui.AdaptiveRow(self.ramp_width, self.ramp_twist, 450))
 		lay.addWidget(w_box)
 
-		ori_box = QtWidgets.QGroupBox("头皮贴合与防翻转扭转")
+		ori_box = QtWidgets.QGroupBox("法线与朝向")
 		o_lay = QtWidgets.QGridLayout(ori_box)
+		o_lay.setContentsMargins(6, 6, 6, 6)
+		o_lay.setHorizontalSpacing(4)
 		self.sp_scalp_blend = QtWidgets.QDoubleSpinBox()
 		self.sp_scalp_blend.setRange(0.0, 1.0)
 		self.sp_scalp_blend.setDecimals(2)
@@ -1521,44 +1888,42 @@ class ZionHairCardWindow(QtWidgets.QDialog):
 		self.sp_tilt.setRange(-45.0, 45.0)
 		self.sp_tilt.setSuffix(" °")
 
-		o_lay.addWidget(QtWidgets.QLabel("头皮法线对齐权重:"), 0, 0)
+		o_lay.addWidget(QtWidgets.QLabel("法线权重"), 0, 0)
 		o_lay.addWidget(self.sp_scalp_blend, 0, 1)
-		o_lay.addWidget(QtWidgets.QLabel("发根内插深度:"), 0, 2)
+		o_lay.addWidget(QtWidgets.QLabel("内嵌"), 0, 2)
 		o_lay.addWidget(self.sp_root_embed, 0, 3)
-		o_lay.addWidget(QtWidgets.QLabel("整体扭转:"), 1, 0)
+		o_lay.addWidget(QtWidgets.QLabel("整体扭转"), 1, 0)
 		o_lay.addWidget(self.sp_twist, 1, 1)
-		o_lay.addWidget(QtWidgets.QLabel("发梢追加扭转:"), 1, 2)
+		o_lay.addWidget(QtWidgets.QLabel("发梢扭转"), 1, 2)
 		o_lay.addWidget(self.sp_twist_tip, 1, 3)
-		o_lay.addWidget(QtWidgets.QLabel("随机扭转 (±):"), 2, 0)
+		o_lay.addWidget(QtWidgets.QLabel("随机 ±"), 2, 0)
 		o_lay.addWidget(self.sp_twist_rand, 2, 1)
-		o_lay.addWidget(QtWidgets.QLabel("法线倾角 Tilt:"), 2, 2)
+		o_lay.addWidget(QtWidgets.QLabel("法线倾角"), 2, 2)
 		o_lay.addWidget(self.sp_tilt, 2, 3)
 		lay.addWidget(ori_box)
 
-		self.btn_apply_geo = QtWidgets.QPushButton("应用形态参数并无损重建当前层")
+		self.btn_apply_geo = QtWidgets.QPushButton("应用参数并重建当前层")
 		self.btn_apply_geo.setMinimumHeight(36)
-		self.btn_apply_geo.setStyleSheet("font-weight: bold; background-color: #2d6a4f; color: white;")
+		self.btn_apply_geo.setProperty("tone", "primary")
 		self.btn_apply_geo.clicked.connect(self._on_rebuild_current_from_curves)
-		lay.addWidget(self.btn_apply_geo)
 		lay.addStretch(1)
-		return w
+		return ui.with_actions(w, self.btn_apply_geo)
 
-	# ---------------- Tab 3 (Phase 1 大升级) ----------------
+	def _update_profile_fields(self, *_):
+		key = self.cmb_profile.currentData()
+		self.sp_tube_sides.setVisible(key in ("tube", "braid"))
+		self.sp_braid_turns.setVisible(key == "braid")
+		self.btn_edit_custom_profile.setVisible(key == "custom")
+
+	# ---------------- Tab 3 ----------------
 	def _build_tab_uv(self):
-		w = QtWidgets.QWidget()
-		lay = QtWidgets.QVBoxLayout(w)
-		lay.setSpacing(6)
-
-		# Alpha 自动切壳参数条
-		alpha_box = QtWidgets.QGroupBox("Alpha 通道自动识别发束 UV 槽位（纯 NumPy，免编译）")
-		a_lay = QtWidgets.QHBoxLayout(alpha_box)
+		w, lay = ui.page()
 		alpha_def = self.spec_data.get("alpha_uv_detect_defaults", {})
 
-		self.btn_load_uv_tex = QtWidgets.QPushButton("1. 加载发片贴图...")
+		self.btn_load_uv_tex = QtWidgets.QPushButton("加载贴图…")
 		self.btn_load_uv_tex.clicked.connect(self._on_load_uv_texture)
-
-		self.btn_detect_alpha_uv = QtWidgets.QPushButton("2. Alpha 自动识别槽位")
-		self.btn_detect_alpha_uv.setStyleSheet("font-weight: bold; background-color: #2d6a4f; color: white; padding: 5px 10px;")
+		self.btn_detect_alpha_uv = QtWidgets.QPushButton("Alpha 识别")
+		self.btn_detect_alpha_uv.setProperty("tone", "primary")
 		self.btn_detect_alpha_uv.clicked.connect(self._on_detect_uv_shells_from_alpha)
 
 		self.sp_alpha_thresh = QtWidgets.QDoubleSpinBox()
@@ -1578,26 +1943,30 @@ class ZionHairCardWindow(QtWidgets.QDialog):
 		self.sp_alpha_pad.setSuffix(" px")
 		self.sp_alpha_pad.setValue(float(alpha_def.get("padding_px", 1.0)))
 
-		self.btn_assign_mat = QtWidgets.QPushButton("赋予双面预览材质")
+		self.btn_assign_mat = QtWidgets.QPushButton("全层预览材质")
+		self.btn_assign_mat.setToolTip("给场景中所有发片层赋予双面预览材质")
 		self.btn_assign_mat.clicked.connect(self._on_assign_preview_shader)
+		lay.addLayout(ui.grid([self.btn_load_uv_tex, self.btn_detect_alpha_uv, self.btn_assign_mat], 3))
+		for field, title in ((self.sp_alpha_thresh, "阈值"), (self.sp_alpha_dilate, "聚丝"), (self.sp_alpha_pad, "留白")):
+			field.setPrefix(title + "  ")
+		lay.addLayout(ui.grid([self.sp_alpha_thresh, self.sp_alpha_dilate, self.sp_alpha_pad], 3))
 
-		a_lay.addWidget(self.btn_load_uv_tex)
-		a_lay.addWidget(self.btn_detect_alpha_uv)
-		a_lay.addWidget(QtWidgets.QLabel("阈值:"))
-		a_lay.addWidget(self.sp_alpha_thresh)
-		a_lay.addWidget(QtWidgets.QLabel("聚丝半径:"))
-		a_lay.addWidget(self.sp_alpha_dilate)
-		a_lay.addWidget(QtWidgets.QLabel("留白:"))
-		a_lay.addWidget(self.sp_alpha_pad)
-		a_lay.addStretch(1)
-		a_lay.addWidget(self.btn_assign_mat)
-		lay.addWidget(alpha_box)
-
-		top_split = QtWidgets.QHBoxLayout()
 		left_col = QtWidgets.QVBoxLayout()
 		self.uv_canvas = UVAtlasCanvasWidget()
 		self.uv_canvas.slotSelected.connect(self._on_canvas_slot_clicked)
 		self.uv_canvas.slotsStructureChanged.connect(self._on_canvas_slots_merged)
+		self.uv_canvas.boxesEdited.connect(self._on_uv_boxes)
+		tools = QtWidgets.QHBoxLayout()
+		self.cmb_box_mode = QtWidgets.QComboBox()
+		for label, mode in (("选择与赋槽", "select"), ("框选新槽", "draw"), ("移动槽位", "move"), ("缩放最近角", "resize")):
+			self.cmb_box_mode.addItem(label, mode)
+		self.cmb_box_mode.currentIndexChanged.connect(lambda _: setattr(self.uv_canvas, "edit_mode", self.cmb_box_mode.currentData()))
+		tools.addWidget(self.cmb_box_mode, 1)
+		for label, redo in (("撤销框", False), ("重做框", True)):
+			b = QtWidgets.QPushButton(label)
+			b.clicked.connect(lambda checked=False, r=redo: self.uv_canvas.restore_edit(r))
+			tools.addWidget(b)
+		left_col.addLayout(tools)
 		left_col.addWidget(self.uv_canvas, 1)
 
 		view_row = QtWidgets.QHBoxLayout()
@@ -1614,101 +1983,97 @@ class ZionHairCardWindow(QtWidgets.QDialog):
 		self.btn_uv_reset_merge = QtWidgets.QPushButton("重置合并")
 		self.btn_uv_reset_merge.clicked.connect(self.uv_canvas.reset_merges)
 
-		self.cb_click_assign_uv = QtWidgets.QCheckBox("单击即赋选中发片")
+		self.cb_click_assign_uv = QtWidgets.QCheckBox("点击画布即赋给选中发片")
 		self.cb_click_assign_uv.setChecked(True)
 
 		view_row.addWidget(self.btn_uv_mode_rgb)
 		view_row.addWidget(self.btn_uv_mode_alpha)
 		view_row.addWidget(self.btn_uv_reset_view)
 		view_row.addWidget(self.btn_uv_reset_merge)
-		view_row.addStretch(1)
-		view_row.addWidget(self.cb_click_assign_uv)
 		left_col.addLayout(view_row)
-
-		lbl_gesture = QtWidgets.QLabel("提示：滚轮缩放 · 中键/Alt+左键平移 · Shift+左键划线合并碎壳 · Ctrl+左键划线拆分")
-		lbl_gesture.setStyleSheet("color: #9aa5b1; font-size: 11px;")
-		left_col.addWidget(lbl_gesture)
+		left_col.addWidget(ui.label("滚轮缩放 · 中键平移 · Shift 划线合并 · Ctrl 划线拆分", wrap=True))
 
 		split_row = QtWidgets.QHBoxLayout()
 		for cnt in (4, 6, 8):
 			b = QtWidgets.QPushButton(f"等分 {cnt} 条")
 			b.clicked.connect(lambda _=False, n=cnt: self._on_quick_split_uv(n))
 			split_row.addWidget(b)
-		self.btn_rand_uv_keep = QtWidgets.QPushButton("保持分布随机化 UV")
-		self.btn_rand_uv_keep.setToolTip("借鉴 GS CurveTools：保持现有各槽位发片数量占比，仅随机重排归属卡片")
-		self.btn_rand_uv_keep.clicked.connect(lambda: self._on_randomize_uvs(preserve_density=True))
-		self.btn_rand_uv_uni = QtWidgets.QPushButton("均匀随机化 UV")
-		self.btn_rand_uv_uni.clicked.connect(lambda: self._on_randomize_uvs(preserve_density=False))
-		split_row.addWidget(self.btn_rand_uv_keep)
-		split_row.addWidget(self.btn_rand_uv_uni)
 		left_col.addLayout(split_row)
-		top_split.addLayout(left_col, 3)
-
 		right_col = QtWidgets.QVBoxLayout()
-		self.tbl_uv_slots = QtWidgets.QTableWidget(0, 6)
-		self.tbl_uv_slots.setHorizontalHeaderLabels(["启用", "槽位名", "U_min", "U_max", "权重", "参考宽"])
+		self.btn_reassign_uv = QtWidgets.QPushButton("赋给选中面")
+		self.btn_reassign_uv.clicked.connect(self._on_reassign_selected_uv)
+		right_col.addLayout(ui.row(self.cb_click_assign_uv, 1, self.btn_reassign_uv))
+		self.tbl_uv_slots = QtWidgets.QTableWidget(0, 10)
+		self.tbl_uv_slots.setHorizontalHeaderLabels(["启用", "槽位名", "U_min", "U_max", "权重", "参考宽", "V_min", "V_max", "旋转°", "UDIM"])
 		self.tbl_uv_slots.horizontalHeader().setStretchLastSection(True)
+		self.tbl_uv_slots.setSelectionBehavior(QtWidgets.QAbstractItemView.SelectRows)
+		self.tbl_uv_slots.setSelectionMode(QtWidgets.QAbstractItemView.SingleSelection)
+		self.tbl_uv_slots.setMinimumHeight(175)
+		self.tbl_uv_slots.setAlternatingRowColors(True)
+		self.tbl_uv_slots.setHorizontalScrollMode(QtWidgets.QAbstractItemView.ScrollPerPixel)
+		self.tbl_uv_slots.currentCellChanged.connect(self._on_uv_row_changed)
 		self.tbl_uv_slots.setColumnWidth(0, 40)
 		self.tbl_uv_slots.setColumnWidth(1, 80)
 		self.tbl_uv_slots.setColumnWidth(2, 56)
 		self.tbl_uv_slots.setColumnWidth(3, 56)
 		self.tbl_uv_slots.setColumnWidth(4, 46)
+		for i in range(5, 10):
+			self.tbl_uv_slots.setColumnWidth(i, 64)
+		self.tbl_uv_slots.setToolTip("向右滚动编辑 V 范围、旋转角度与 UDIM。MetaHuman 建议 0°、1001。")
 		self.tbl_uv_slots.itemChanged.connect(self._on_uv_table_edited)
 		right_col.addWidget(self.tbl_uv_slots, 1)
 
 		preset_row = QtWidgets.QHBoxLayout()
-		self.btn_save_uv_json = QtWidgets.QPushButton("保存图集预设(JSON)")
+		self.btn_save_uv_json = QtWidgets.QPushButton("保存图集预设")
 		self.btn_load_uv_json = QtWidgets.QPushButton("加载图集预设")
 		self.btn_save_uv_json.clicked.connect(self._on_save_uv_preset)
 		self.btn_load_uv_json.clicked.connect(self._on_load_uv_preset)
 		preset_row.addWidget(self.btn_save_uv_json)
 		preset_row.addWidget(self.btn_load_uv_json)
 		right_col.addLayout(preset_row)
-		top_split.addLayout(right_col, 2)
-		lay.addLayout(top_split, 1)
+		self.btn_rand_uv_keep = QtWidgets.QPushButton("保持分布")
+		self.btn_rand_uv_keep.setToolTip("全层随机重排槽位，保留各槽位现有的发片数量占比")
+		self.btn_rand_uv_keep.clicked.connect(lambda: self._on_randomize_uvs(preserve_density=True))
+		self.btn_rand_uv_uni = QtWidgets.QPushButton("均匀分布")
+		self.btn_rand_uv_uni.clicked.connect(lambda: self._on_randomize_uvs(preserve_density=False))
+		right_col.addLayout(ui.row("全层随机", self.btn_rand_uv_keep, self.btn_rand_uv_uni))
+		lay.addWidget(ui.AdaptiveRow(left_col, right_col, 625, (6, 5)), 1)
 
-		cfg_box = QtWidgets.QGroupBox("MetaHuman 双 UV 分配规则")
-		c_lay = QtWidgets.QGridLayout(cfg_box)
 		self.cmb_uv_mode = QtWidgets.QComboBox()
 		self.cmb_uv_mode.addItem("按权重随机分配", "weighted_random")
-		self.cmb_uv_mode.addItem("按发片宽度自动匹配槽位", "width_match")
-		self.cmb_uv_mode.addItem("锁定首个启用槽位", "single")
+		self.cmb_uv_mode.addItem("匹配发片宽度", "width_match")
+		self.cmb_uv_mode.addItem("首个启用槽位", "single")
 
 		self.sp_flip_u = QtWidgets.QDoubleSpinBox()
 		self.sp_flip_u.setRange(0.0, 1.0)
 		self.sp_flip_u.setDecimals(2)
 
-		self.cb_root_top = QtWidgets.QCheckBox("UV0 Root 在纹理顶部 (Maya V_max / UE V=0)")
+		self.cb_root_top = QtWidgets.QCheckBox("发根在贴图顶部")
 		self.cb_root_top.setChecked(True)
 		self.cb_root_top.toggled.connect(self.uv_canvas.set_root_at_top)
 
 		self.cmb_uv1_mode = QtWidgets.QComboBox()
-		self.cmb_uv1_mode.addItem("发根头皮 UV (MetaHuman rootUV 标准)", "root_point")
-		self.cmb_uv1_mode.addItem("逐顶点头皮投影 UV1", "per_vertex")
+		self.cmb_uv1_mode.addItem("发根头皮 UV", "root_point")
+		self.cmb_uv1_mode.addItem("逐顶点投影", "per_vertex")
 
-		c_lay.addWidget(QtWidgets.QLabel("UV0 分配策略:"), 0, 0)
-		c_lay.addWidget(self.cmb_uv_mode, 0, 1)
-		c_lay.addWidget(QtWidgets.QLabel("随机水平镜像概率:"), 0, 2)
-		c_lay.addWidget(self.sp_flip_u, 0, 3)
-		c_lay.addWidget(self.cb_root_top, 1, 0, 1, 2)
-		c_lay.addWidget(QtWidgets.QLabel("UV1 (rootUV):"), 1, 2)
-		c_lay.addWidget(self.cmb_uv1_mode, 1, 3)
-		lay.addWidget(cfg_box)
+		self.sp_flip_u.setPrefix("镜像概率  ")
+		self.cb_root_top.setToolTip("UV0 发根位于 Maya 的 V_max，对应 UE 的 V=0")
+		lay.addWidget(ui.AdaptiveRow(ui.row("UV0", (self.cmb_uv_mode, 1), self.sp_flip_u),
+			ui.row("UV1", (self.cmb_uv1_mode, 1), self.cb_root_top), 665))
 		return w
 
 	# ---------------- Tab 4 ----------------
 	def _build_tab_export(self):
-		w = QtWidgets.QWidget()
-		lay = QtWidgets.QVBoxLayout(w)
-
-		post_box = QtWidgets.QGroupBox("1. 法线传递、RGBA 顶点色与发片微调")
-		p_lay = QtWidgets.QGridLayout(post_box)
+		w, lay = ui.page()
+		post_box = QtWidgets.QWidget()
+		p_lay = QtWidgets.QVBoxLayout(post_box)
+		p_lay.setContentsMargins(0, 0, 0, 0)
 		self.sp_proxy_blend = QtWidgets.QDoubleSpinBox()
 		self.sp_proxy_blend.setRange(0.0, 1.0)
 		self.sp_proxy_blend.setDecimals(2)
 		self.sp_proxy_blend.setValue(0.85)
-		self.btn_transfer_norm = QtWidgets.QPushButton("一键法线传递并锁定法线")
-		self.btn_toggle_norm = QtWidgets.QPushButton("切换法线显示")
+		self.btn_transfer_norm = QtWidgets.QPushButton("传递并锁定法线")
+		self.btn_toggle_norm = QtWidgets.QPushButton("显示法线")
 		self.btn_toggle_norm.setCheckable(True)
 		self.btn_transfer_norm.clicked.connect(self._on_transfer_normals)
 		self.btn_toggle_norm.toggled.connect(self._on_toggle_normals)
@@ -1716,134 +2081,123 @@ class ZionHairCardWindow(QtWidgets.QDialog):
 		self.cmb_vc_preset = QtWidgets.QComboBox()
 		for k in self.spec_data.get("vertex_color_presets", {}):
 			self.cmb_vc_preset.addItem(k, k)
-		self.btn_refresh_vc = QtWidgets.QPushButton("一键刷新顶点色")
-		self.btn_toggle_vc = QtWidgets.QPushButton("切换顶点色预览")
+		self.btn_refresh_vc = QtWidgets.QPushButton("刷新顶点色")
+		self.btn_toggle_vc = QtWidgets.QPushButton("预览顶点色")
 		self.btn_toggle_vc.setCheckable(True)
 		self.btn_refresh_vc.clicked.connect(self._on_refresh_vertex_colors)
 		self.btn_toggle_vc.toggled.connect(self._on_toggle_vcolors)
 
-		p_lay.addWidget(QtWidgets.QLabel("代理法线混合:"), 0, 0)
-		p_lay.addWidget(self.sp_proxy_blend, 0, 1)
-		p_lay.addWidget(self.btn_transfer_norm, 0, 2)
-		p_lay.addWidget(self.btn_toggle_norm, 0, 3)
-		p_lay.addWidget(QtWidgets.QLabel("顶点色规范预设:"), 1, 0)
-		p_lay.addWidget(self.cmb_vc_preset, 1, 1)
-		p_lay.addWidget(self.btn_refresh_vc, 1, 2)
-		p_lay.addWidget(self.btn_toggle_vc, 1, 3)
-
-		hg_row = QtWidgets.QHBoxLayout()
-		self.btn_sel_src_crv = QtWidgets.QPushButton("选中发片/面 → 精准反选源曲线")
-		self.btn_sel_roots = QtWidgets.QPushButton("一键选发根顶点")
-		self.btn_sel_tips = QtWidgets.QPushButton("一键选发梢顶点")
-		self.btn_reassign_uv = QtWidgets.QPushButton("选中面改到当前 UV 槽位")
-		self.btn_sel_src_crv.clicked.connect(lambda: mayaio.select_source_curves_from_selection())
+		self.sp_proxy_blend.setPrefix("混合  ")
+		self.sp_proxy_blend.valueChanged.connect(self._sync_brush_options_if_loaded)
+		p_lay.addWidget(ui.label("法线传递、顶点色刷新和顶点选择会作用于所有发片层。", wrap=True))
+		p_lay.addLayout(ui.row((self.sp_proxy_blend, 1), self.btn_transfer_norm, self.btn_toggle_norm))
+		p_lay.addLayout(ui.row((self.cmb_vc_preset, 1), self.btn_refresh_vc, self.btn_toggle_vc))
+		self.btn_sel_roots = QtWidgets.QPushButton("选发根顶点")
+		self.btn_sel_tips = QtWidgets.QPushButton("选发梢顶点")
 		self.btn_sel_roots.clicked.connect(lambda: mayaio.select_card_roots_or_tips(self._all_layer_meshes(), "roots"))
 		self.btn_sel_tips.clicked.connect(lambda: mayaio.select_card_roots_or_tips(self._all_layer_meshes(), "tips"))
-		self.btn_reassign_uv.clicked.connect(self._on_reassign_selected_uv)
-		for b in (self.btn_sel_src_crv, self.btn_sel_roots, self.btn_sel_tips, self.btn_reassign_uv):
-			hg_row.addWidget(b)
-		p_lay.addLayout(hg_row, 2, 0, 1, 4)
-		lay.addWidget(post_box)
+		p_lay.addLayout(ui.row(self.btn_sel_roots, self.btn_sel_tips))
+		p_lay.addLayout(ui.row(self._action_button("合并当前层副本", "bake"), self._action_button("合并全部层副本", "combine"),
+							  self._action_button("修复当前层", "heal")))
+		ui.fold(lay, "法线、顶点色与网格整理", post_box)
 
-		lod_box = QtWidgets.QGroupBox("2. MetaHuman 多级 LOD 与 UE5 双模式导出 (Option C 兼容)")
-		l_lay = QtWidgets.QGridLayout(lod_box)
-		self.btn_gen_lods = QtWidgets.QPushButton("一键生成 LOD0 / LOD1 / LOD2 网格")
+		lod_box = QtWidgets.QGroupBox("UE5 输出  ·  全部发片层")
+		l_lay = QtWidgets.QVBoxLayout(lod_box)
+		self.btn_gen_lods = QtWidgets.QPushButton("生成 LOD 0 / 1 / 2")
 		self.btn_gen_lods.clicked.connect(self._on_generate_lods)
 		self.cb_preserve_ext_lod0 = QtWidgets.QCheckBox("LOD0 保留外部精修原模")
 		self.cb_preserve_ext_lod0.setChecked(bool(self.spec_data.get("bridge_defaults", {}).get("preserve_external_lod0", True)))
-		self.lbl_lod_info = QtWidgets.QLabel("LOD 状态：尚未生成（导出时也可直接按当前发片层合并输出）")
+		self.lbl_lod_info = ui.label("未生成 LOD 时，直接合并现有发片层导出。", wrap=True)
 
 		self.cmb_export_mode = QtWidgets.QComboBox()
-		self.cmb_export_mode.addItem("双模式同时导出 (*_Mesh.fbx + *_GroomCards.fbx)", "both")
-		self.cmb_export_mode.addItem("仅独立发片网格 FBX (Static / Skeletal Mesh)", "standalone_mesh")
-		self.cmb_export_mode.addItem("仅 UE5 Groom Asset Cards FBX", "groom_cards")
-
-		self.cb_z_up = QtWidgets.QCheckBox("Z-Up 导出 (UE5 标准)")
+		self.cmb_export_mode.addItem("发片网格 + Groom Cards", "both")
+		self.cmb_export_mode.addItem("仅发片网格", "standalone_mesh")
+		self.cmb_export_mode.addItem("仅 Groom Cards", "groom_cards")
+		self.cb_z_up = QtWidgets.QCheckBox("Z 轴向上")
 		self.cb_z_up.setChecked(True)
-		self.cb_include_lods = QtWidgets.QCheckBox("包含已生成的 LOD 组")
+		self.cb_include_lods = QtWidgets.QCheckBox("包含已生成的 LOD")
 		self.cb_include_lods.setChecked(True)
+		self.cb_include_lods.setToolTip("只对发片网格 FBX 生效")
+		self.cmb_export_mode.currentIndexChanged.connect(
+			lambda *_: self.cb_include_lods.setEnabled(self.cmb_export_mode.currentData() != "groom_cards"))
 
 		self.le_fbx_out = QtWidgets.QLineEdit()
-		self.le_fbx_out.setPlaceholderText("选择 UE5 FBX 导出路径...")
-		self.btn_browse_fbx = QtWidgets.QPushButton("浏览...")
+		self.le_fbx_out.setPlaceholderText("选择 FBX 保存位置…")
+		self.btn_browse_fbx = QtWidgets.QPushButton("浏览…")
 		self.btn_browse_fbx.clicked.connect(self._on_browse_fbx)
-
-		l_lay.addWidget(self.btn_gen_lods, 0, 0)
-		l_lay.addWidget(self.cb_preserve_ext_lod0, 0, 1)
-		l_lay.addWidget(self.lbl_lod_info, 0, 2, 1, 2)
-		l_lay.addWidget(QtWidgets.QLabel("UE5 资产形态:"), 1, 0)
-		l_lay.addWidget(self.cmb_export_mode, 1, 1)
-		l_lay.addWidget(self.cb_z_up, 1, 2)
-		l_lay.addWidget(self.cb_include_lods, 1, 3)
-		l_lay.addWidget(QtWidgets.QLabel("FBX 输出路径:"), 2, 0)
-		l_lay.addWidget(self.le_fbx_out, 2, 1, 1, 2)
-		l_lay.addWidget(self.btn_browse_fbx, 2, 3)
+		l_lay.addLayout(ui.row("类型", (self.cmb_export_mode, 1)))
+		l_lay.addLayout(ui.row("路径", (self.le_fbx_out, 1), self.btn_browse_fbx))
+		l_lay.addLayout(ui.row(self.cb_z_up, self.cb_include_lods, 1))
+		l_lay.addSpacing(4)
+		l_lay.addLayout(ui.row(self.btn_gen_lods, self.cb_preserve_ext_lod0, 1))
+		l_lay.addWidget(self.lbl_lod_info)
 		lay.addWidget(lod_box)
 
-		val_box = QtWidgets.QGroupBox("3. MetaHuman 规范体检报告")
-		v_lay = QtWidgets.QVBoxLayout(val_box)
-		self.tbl_report = QtWidgets.QTableWidget(0, 5)
-		self.tbl_report.setHorizontalHeaderLabels(["状态", "检查项", "实测数据", "MetaHuman 规范", "修复建议"])
-		self.tbl_report.horizontalHeader().setStretchLastSection(True)
-		self.tbl_report.setEditTriggers(QtWidgets.QAbstractItemView.NoEditTriggers)
-		self.tbl_report.setColumnWidth(0, 58)
-		self.tbl_report.setColumnWidth(1, 145)
-		self.tbl_report.setColumnWidth(2, 165)
-		self.tbl_report.setColumnWidth(3, 175)
-		v_lay.addWidget(self.tbl_report)
-		lay.addWidget(val_box, 1)
+		self.lbl_report_summary = ui.label("导出前会自动检查，也可提前查看修复建议。", wrap=True)
+		lay.addLayout(ui.row(ui.label("MetaHuman 规范检查", "section"), (self.lbl_report_summary, 1), spacing=14))
+		self.tbl_report = ui.CheckReport()
+		self.cmb_export_mode.currentIndexChanged.connect(self._reset_report)
+		lay.addWidget(self.tbl_report, 1)
 
-		act_row = QtWidgets.QHBoxLayout()
-		self.btn_validate = QtWidgets.QPushButton("1. MetaHuman 规范体检")
+		self.btn_validate = QtWidgets.QPushButton("规范检查")
 		self.btn_validate.setMinimumHeight(38)
-		self.btn_export_fbx = QtWidgets.QPushButton("2. 一键导出 UE5 FBX")
+		self.btn_export_fbx = QtWidgets.QPushButton("导出 FBX")
 		self.btn_export_fbx.setMinimumHeight(38)
-		self.btn_export_fbx.setStyleSheet("font-weight: bold; background-color: #2d6a4f; color: white;")
+		self.btn_export_fbx.setProperty("tone", "primary")
 		self.btn_validate.clicked.connect(self._on_validate)
 		self.btn_export_fbx.clicked.connect(self._on_export_fbx)
-		act_row.addWidget(self.btn_validate)
-		act_row.addWidget(self.btn_export_fbx)
-		lay.addLayout(act_row)
-		return w
+		return ui.with_actions(w, self.btn_validate, self.btn_export_fbx)
 
 	# ------------------------------------------------------------------
 	# 状态同步与数据绑定
 	# ------------------------------------------------------------------
-
-	def _refresh_plugin_bridge_status(self):
-		self._plugin_status = adapters.detect_installed_plugins()
-		for key, lbl, btn in (
-			("gs_curvetools", self.lbl_gs_status, self.btn_launch_gs),
-			("haircard_creator", self.lbl_hcc_status, self.btn_launch_hcc),
-		):
-			info = self._plugin_status.get(key, {})
-			installed = bool(info.get("installed"))
-			loaded = bool(info.get("loaded"))
-			title = info.get("label", key)
-			if loaded:
-				lbl.setText(f"{title}: 已加载")
-				lbl.setStyleSheet("color: #68d391; font-weight: bold;")
-				btn.setEnabled(True)
-			elif installed:
-				lbl.setText(f"{title}: 已安装")
-				lbl.setStyleSheet("color: #90cdf4; font-weight: bold;")
-				btn.setEnabled(True)
-			else:
-				lbl.setText(f"{title}: 未安装")
-				lbl.setStyleSheet("color: #a0aec0;")
-				btn.setEnabled(False)
 
 	def _pick_mesh_to(self, line_edit):
 		sel = cmds.ls(selection=True, long=True) or []
 		for n in sel:
 			if cmds.nodeType(n) == "mesh" or cmds.listRelatives(n, shapes=True, type="mesh"):
 				line_edit.setText(n)
-				self.lbl_status.setText(f"已绑定网格: {n}")
+				self._sync_brush_options_if_loaded()
+				self.lbl_status.setText(f"已拾取{'头皮' if line_edit is self.le_scalp else '代理头壳'}「{n.rsplit('|', 1)[-1]}」。")
 				return
 		QtWidgets.QMessageBox.information(self, "提示", "请先在视口或大纲中选中一个多边形网格。")
 
+	def _on_scene_opened(self):
+		self._close_fill_popup(scene_changed=True)
+		self._reset_layer_flow()
+		self.btn_layers.setChecked(False)
+		self.tabs.setCurrentIndex(0)
+		self.sub_tabs_geo.setCurrentIndex(0)
+		self.layers = [core.CardLayerConfig.from_dict(d) for d in self.spec_data.get("default_layers", [])]
+		self.uv_slots = [core.UVSlot.from_dict(d) for d in self.spec_data.get("default_uv_slots", [])]
+		self.current_layer_idx = 0
+		self._lod_meshes = {}
+		self._lod_revision = None
+		self.lbl_lod_info.setText("未生成 LOD 时，直接合并现有发片层导出。")
+		self._reset_report()
+		self.le_fbx_out.clear()
+		self.uv_canvas.load_texture("")
+		self.uv_canvas.reset_view()
+		self.uv_canvas._selected_idx = 0
+		self._on_uv_view_mode("rgb")
+		self.cmb_box_mode.setCurrentIndex(0)
+		self.cmb_templates.clear()
+		self.cmb_templates.addItems(sorted(mayaio._get_json_attr(mayaio.ROOT_GROUP_NAME, "zionShapeTemplates") or {}))
+		for button in (self.btn_color_mode, self.btn_toggle_norm, self.btn_toggle_vc):
+			self._display_checked(button, False)
+		self.lbl_status.setText("已切换场景。选择建片方式或继续精修已有图层。")
+		self.le_scalp.clear()
+		self.le_proxy.clear()
+		self.sp_proxy_blend.setValue(.85)
+		self._sync_from_scene_if_any()
+		self._refresh_layer_list()
+		self._load_layer_to_ui()
+		self._refresh_uv_table_and_canvas(reset_merge=True)
+		self._update_hud_stats()
+
 	def _sync_from_scene_if_any(self):
 		scene_layers = mayaio.list_scene_layers()
+		self.uv_slots = mayaio.load_scene_atlas() or self.uv_slots
 		if scene_layers:
 			self.layers = [l["config"] for l in scene_layers]
 		bound_scalp, bound_proxy = mayaio.get_scene_bound_scalp_and_proxy()
@@ -1865,21 +2219,125 @@ class ZionHairCardWindow(QtWidgets.QDialog):
 		try:
 			scene_map = {l["config"].name: l for l in mayaio.list_scene_layers()}
 			self.lst_layers.clear()
+			self.cmb_layer.blockSignals(True)
+			self.cmb_layer.clear()
 			for cfg in self.layers:
 				info = scene_map.get(cfg.name)
-				src_tag = _SOURCE_TAG_LABELS.get(getattr(cfg, "source_kind", "procedural"), "程序")
 				if info:
 					st = info["stats"]
-					suffix = f"  [{src_tag} | {st.get('cards', 0)}片 / {st.get('triangles', 0):,}面]"
+					tag = "保真" if info["preserve_mesh"] else "可编辑"
+					details = f"{tag}   ·   {st.get('cards', 0):,} 片   ·   {st.get('triangles', 0):,} 面"
 				else:
-					suffix = "  [未生成]"
-				self.lst_layers.addItem(f"{cfg.name} ({cfg.role}){suffix}")
+					details = f"{cfg.role}   ·   未生成"
+				item = QtWidgets.QListWidgetItem(cfg.name)
+				item.setData(QtCore.Qt.UserRole, details)
+				item.setData(QtCore.Qt.UserRole + 1, bool(info))
+				item.setToolTip(cfg.name + "  " + details)
+				self.lst_layers.addItem(item)
+				self.cmb_layer.addItem(cfg.name)
+				self.cmb_layer.setItemData(self.cmb_layer.count()-1, item.toolTip(), QtCore.Qt.ToolTipRole)
 			if self.layers:
-				idx = max(0, min(self.current_layer_idx, len(self.layers) - 1))
-				self.current_layer_idx = idx
-				self.lst_layers.setCurrentRow(idx)
+				self.current_layer_idx = max(0, min(self.current_layer_idx, len(self.layers)-1))
+				self.lst_layers.setCurrentRow(self.current_layer_idx)
 		finally:
+			self.cmb_layer.blockSignals(False)
 			self._syncing_ui = False
+		has_mesh = any(layer.get("mesh") for layer in scene_map.values())
+		for button in (self.btn_color_mode, self.btn_export_fbx, self.btn_gen_lods, self.btn_assign_mat):
+			button.setEnabled(has_mesh)
+		self.btn_rebuild_all.setEnabled(any(
+			cfg.name in scene_map and not scene_map[cfg.name]["preserve_mesh"] for cfg in self.layers))
+		self._live_sync.refresh()
+		self._sync_live_layer()
+
+	def _sync_live_layer(self):
+		cfg = self._current_layer()
+		if cfg:
+			self._live_sync.start(cfg.name)
+		self.cmb_layer.setCurrentIndex(self.current_layer_idx)
+		self.cmb_layer.setToolTip(self.cmb_layer.currentData(QtCore.Qt.ToolTipRole) or "")
+		item = self.lst_layers.currentItem()
+		generated = bool(item and item.data(QtCore.Qt.UserRole + 1))
+		editable = generated and cfg.source_kind == "procedural"
+		for button in (self.btn_native_edit, self.btn_rebuild_cur, self.btn_apply_geo, self.btn_apply_surface):
+			button.setEnabled(editable)
+			button.setToolTip("作用于当前图层" if editable else "请先建片或选择可编辑图层")
+		self.build_hint.setText("当前层已有发片，曲线和网格建片会另建图层并保留原对象。" if generated
+								else "直绘需要先拾取头皮。曲线和网格建片会保留原对象。")
+		self.btn_del_layer.setEnabled(len(self.layers) > 1)
+		self._show_sync_state(self._live_sync.enabled)
+		self._refresh_freeze_state()
+
+	def _show_sync_state(self, enabled):
+		blocked = self.btn_live_sync.blockSignals(True)
+		self.btn_live_sync.setChecked(enabled)
+		self.btn_live_sync.blockSignals(blocked)
+		self.btn_live_sync.setIcon(ui.icon("sync", ui.ACCENT if enabled else "#ffd38d", 14))
+		self.btn_live_sync.setText("自动更新" if enabled else "已暂停")
+
+	@staticmethod
+	def _display_checked(button, checked):
+		"""回显状态时不触发 Maya 的显示、冻结或工具切换命令。"""
+		previous = button.blockSignals(True)
+		try:
+			button.setChecked(bool(checked))
+		finally:
+			button.blockSignals(previous)
+
+	def _refresh_freeze_state(self):
+		cfg = self._current_layer()
+		layer = mayaio._lookup_card_layer(cfg.name, mayaio.ROOT_GROUP_NAME) if cfg else None
+		mesh = layer.get("mesh") if layer else None
+		curves = mayaio._get_layer_curves_group(layer["group"]) if layer else None
+		shown = bool(layer and cmds.getAttr(layer["group"] + ".visibility"))
+		cards_on = bool(shown and mesh and cmds.getAttr(mesh + ".visibility"))
+		curves_on = bool(shown and curves and cmds.getAttr(curves + ".visibility"))
+		frozen = mesh and cmds.getAttr(mesh + ".overrideEnabled") and cmds.getAttr(mesh + ".overrideDisplayType") == 2
+		for button, available, checked in (
+			(self.btn_vis_all, mesh and curves, cards_on and curves_on),
+			(self.btn_vis_geo, mesh, cards_on and not curves_on),
+			(self.btn_vis_crv, curves, curves_on and not cards_on),
+			(self.btn_vis_hide, mesh or curves, not cards_on and not curves_on),
+			(self.btn_vis_freeze, mesh, frozen),
+		):
+			button.setEnabled(bool(available))
+			self._display_checked(button, available and checked)
+		self.btn_guide_color.setEnabled(bool(curves))
+		self.btn_reset_guide_color.setEnabled(bool(curves))
+
+	def _reset_layer_flow(self):
+		self._binding_drafts = {}
+		self._shown_binding = None
+		overlay = sys.modules.get("ZionHairCardOverlay")
+		if overlay and self.btn_xray_toggle.isChecked():
+			overlay.clear_overlay_state(clear_xray=True)
+		self._display_checked(self.btn_xray_toggle, False)
+		self._stop_layer_brush()
+
+	@staticmethod
+	def _stored_binding(layer):
+		if not layer:
+			return None
+		group = layer["group"]
+		return (
+			mayaio._resolve_message_link(group, mayaio.MSG_ATTR_SCALP) or "",
+			mayaio._resolve_message_link(group, mayaio.MSG_ATTR_PROXY) or "",
+			float(mayaio._get_json_attr(group, "zionProxyBlend") or 0.),
+		)
+
+	def _target_binding(self, name, layer):
+		stored = self._stored_binding(layer)
+		if not hasattr(self, "_binding_drafts"):
+			self._binding_drafts = {}
+		draft = self._binding_drafts.get(name)
+		if draft and draft[0] != stored:
+			# 已重建、改名或重新绑定，旧草稿不得覆盖新的场景连接。
+			self._binding_drafts.pop(name)
+			draft = None
+		return draft[1] if draft else stored
+
+	def _binding_fields(self):
+		return self.le_scalp.text().strip(), self.le_proxy.text().strip(), self.sp_proxy_blend.value()
 
 	def _load_layer_to_ui(self):
 		cfg = self._current_layer()
@@ -1887,6 +2345,18 @@ class ZionHairCardWindow(QtWidgets.QDialog):
 			return
 		self._syncing_ui = True
 		try:
+			target = mayaio._lookup_card_layer(cfg.name, mayaio.ROOT_GROUP_NAME)
+			# 未生成的层沿用上一次拾取，已有层只显示本层的绑定或待应用的修改。
+			values = self._target_binding(cfg.name, target)
+			if values is not None:
+				self.le_scalp.setText(values[0])
+				self.le_proxy.setText(values[1])
+				self.sp_proxy_blend.setValue(values[2])
+			self._shown_binding = self._binding_fields() if values is not None else None
+			presets = self.spec_data.get("vertex_color_presets", {})
+			key = next((key for key, mapping in presets.items() if mapping == cfg.vertex_color_map), None)
+			self.cmb_vc_preset.setPlaceholderText("图层自定义")
+			self.cmb_vc_preset.setCurrentIndex(self.cmb_vc_preset.findData(key) if key is not None else -1)
 			self.sp_sample_ratio.setValue(cfg.sample_ratio * 100.0)
 			self.sp_max_strands.setValue(cfg.max_strands)
 			self.sp_min_spacing.setValue(cfg.min_root_spacing_cm)
@@ -1913,6 +2383,14 @@ class ZionHairCardWindow(QtWidgets.QDialog):
 
 			self.sp_scalp_blend.setValue(cfg.scalp_normal_blend)
 			self.sp_root_embed.setValue(cfg.root_embed_cm)
+			self.sp_thickness.setValue(cfg.thickness_cm)
+			self.sp_contact.setValue(cfg.root_contact)
+			self.sp_falloff.setValue(cfg.contact_falloff)
+			self.ramp_spacing.set_points(cfg.uv_spacing)
+			self.sp_braid_count.setValue(cfg.braid_strands)
+			for i, (slot, flip) in enumerate(self.shell_controls):
+				slot.setValue(cfg.shell_slots[i] + 1 if i < len(cfg.shell_slots) else 0)
+				flip.setChecked(i < len(cfg.shell_flips) and cfg.shell_flips[i])
 			self.sp_twist.setValue(cfg.twist_deg)
 			self.sp_twist_tip.setValue(cfg.twist_tip_deg)
 			self.sp_twist_rand.setValue(cfg.twist_random_deg)
@@ -1930,11 +2408,22 @@ class ZionHairCardWindow(QtWidgets.QDialog):
 		finally:
 			self._syncing_ui = False
 		self._refresh_uv_table_and_canvas(reset_merge=False)
+		if self.btn_xray_toggle.isChecked():
+			self._on_toggle_xray_overlay(True)
+		self._retarget_layer_brush(cfg, target)
 
 	def _save_ui_to_current_layer(self):
 		cfg = self._current_layer()
 		if not cfg or self._syncing_ui:
 			return
+		fields = self._binding_fields()
+		if fields != self._shown_binding:
+			stored = self._stored_binding(mayaio._lookup_card_layer(cfg.name, mayaio.ROOT_GROUP_NAME))
+			if fields != stored:
+				self._binding_drafts[cfg.name] = (stored, fields)
+			else:
+				self._binding_drafts.pop(cfg.name, None)
+			self._shown_binding = fields
 		cfg.sample_ratio = self.sp_sample_ratio.value() / 100.0
 		cfg.max_strands = self.sp_max_strands.value()
 		cfg.min_root_spacing_cm = self.sp_min_spacing.value()
@@ -1959,6 +2448,14 @@ class ZionHairCardWindow(QtWidgets.QDialog):
 
 		cfg.scalp_normal_blend = self.sp_scalp_blend.value()
 		cfg.root_embed_cm = self.sp_root_embed.value()
+		cfg.thickness_cm = self.sp_thickness.value()
+		cfg.root_contact = self.sp_contact.value()
+		cfg.contact_falloff = self.sp_falloff.value()
+		cfg.braid_strands = self.sp_braid_count.value()
+		cfg.uv_spacing = self.ramp_spacing.points()
+		cfg.uv_spacing[0][1], cfg.uv_spacing[-1][1] = 0., 1.
+		cfg.shell_slots = [slot.value() - 1 for slot, _ in self.shell_controls]
+		cfg.shell_flips = [flip.isChecked() for _, flip in self.shell_controls]
 		cfg.twist_deg = self.sp_twist.value()
 		cfg.twist_tip_deg = self.sp_twist_tip.value()
 		cfg.twist_random_deg = self.sp_twist_rand.value()
@@ -1974,6 +2471,9 @@ class ZionHairCardWindow(QtWidgets.QDialog):
 			cfg.vertex_color_map = dict(self.spec_data["vertex_color_presets"][vc_key])
 
 	def _refresh_uv_table_and_canvas(self, reset_merge=False):
+		if reset_merge:
+			self.uv_canvas._undo_slots.clear()
+			self.uv_canvas._redo_slots.clear()
 		cfg = self._current_layer()
 		active = set(cfg.uv_slot_indices) if cfg else set()
 		self._syncing_ui = True
@@ -1991,6 +2491,8 @@ class ZionHairCardWindow(QtWidgets.QDialog):
 				self.tbl_uv_slots.setItem(r, 3, QtWidgets.QTableWidgetItem(f"{sl.u_max:.3f}"))
 				self.tbl_uv_slots.setItem(r, 4, QtWidgets.QTableWidgetItem(f"{sl.weight:.2f}"))
 				self.tbl_uv_slots.setItem(r, 5, QtWidgets.QTableWidgetItem(f"{sl.width_hint:.2f}"))
+				for col, value in enumerate((f"{sl.v_min:.4f}", f"{sl.v_max:.4f}", sl.rotation, sl.udim), 6):
+					self.tbl_uv_slots.setItem(r, col, QtWidgets.QTableWidgetItem(str(value)))
 		finally:
 			self._syncing_ui = False
 		self.uv_canvas.set_data(
@@ -1999,6 +2501,8 @@ class ZionHairCardWindow(QtWidgets.QDialog):
 			selected_idx=min(self.uv_canvas._selected_idx, max(0, len(self.uv_slots) - 1)),
 			reset_merge=reset_merge,
 		)
+		if self.uv_slots and self.tbl_uv_slots.currentRow() != self.uv_canvas._selected_idx:
+			self.tbl_uv_slots.setCurrentCell(self.uv_canvas._selected_idx, 0)
 		self._refresh_single_card_uv_combo()
 
 	def _refresh_single_card_uv_combo(self):
@@ -2010,7 +2514,7 @@ class ZionHairCardWindow(QtWidgets.QDialog):
 			self.cmb_ov_uv_slot.clear()
 			self.cmb_ov_uv_slot.addItem("跟随图层规则", None)
 			for idx, sl in enumerate(self.uv_slots):
-				self.cmb_ov_uv_slot.addItem(f"{idx}: {sl.name}", idx)
+				self.cmb_ov_uv_slot.addItem(f"{idx+1}: {sl.name}", idx)
 			if prev_data is not None:
 				found = self.cmb_ov_uv_slot.findData(prev_data)
 				if found >= 0:
@@ -2036,7 +2540,7 @@ class ZionHairCardWindow(QtWidgets.QDialog):
 			idx = self.cmb_profile.findData("custom")
 			if idx >= 0:
 				self.cmb_profile.setCurrentIndex(idx)
-			self.lbl_status.setText("已更新自定义 2D 发片截面，点击「应用形态参数并无损重建当前层」即可生效。")
+			self.lbl_status.setText("已更新自定义 2D 发片截面，点击「应用参数并重建当前层」即可生效。")
 
 	def _on_set_layer_display(self, show_cards=None, show_curves=None, frozen=None):
 		cfg = self._current_layer()
@@ -2048,16 +2552,33 @@ class ZionHairCardWindow(QtWidgets.QDialog):
 			show_curves=show_curves,
 			frozen=frozen,
 		)
+		self._refresh_freeze_state()
 		if ok:
 			self.lbl_status.setText(f"已更新图层「{cfg.name}」的视口显示/冻结状态。")
+
+	def _on_guide_color(self, reset):
+		name = self._current_layer().name
+		try:
+			color = None
+			if not reset:
+				layer = mayaio._lookup_card_layer(name, mayaio.ROOT_GROUP_NAME)
+				if not layer:
+					raise RuntimeError("请先生成引导线。")
+				rgb = mayaio._get_json_attr(layer["group"], "zionGuideColor") or (.3, .8, 1.)
+				pick = QtWidgets.QColorDialog.getColor(QtGui.QColor.fromRgbF(*rgb), self, "当前层引导线颜色")
+				if not pick.isValid():
+					return
+				color = pick.getRgbF()[:3]
+			mayaio.set_guide_color(name, color)
+			self.lbl_status.setText(f"已更新「{name}」的引导线颜色。")
+		except RuntimeError as exc:
+			self.lbl_status.setText(str(exc))
 
 	def _on_toggle_color_mode(self, checked):
 		cnt = mayaio.toggle_layer_color_mode(enabled=checked)
 		if checked:
-			self.btn_color_mode.setStyleSheet("font-weight: bold; background-color: #b7791f; color: white;")
 			self.lbl_status.setText(f"已开启图层着色模式（Color Mode，覆盖 {cnt} 个发片层，关闭可一键还原原材质）。")
 		else:
-			self.btn_color_mode.setStyleSheet("")
 			self.lbl_status.setText(f"已关闭图层着色模式，还原 {cnt} 个发片层的原有渲染材质。")
 
 	def _on_viewport_transparency_changed(self, _idx):
@@ -2078,6 +2599,7 @@ class ZionHairCardWindow(QtWidgets.QDialog):
 
 	def _collect_brush_options(self):
 		return {
+			"sculpt_mode": self.cmb_sculpt_mode.currentData(),
 			"radius_px": self.sp_brush_radius.value(),
 			"strength": self.sp_brush_strength.value(),
 			"lock_length": self.cb_brush_lock_len.isChecked(),
@@ -2088,21 +2610,90 @@ class ZionHairCardWindow(QtWidgets.QDialog):
 			"place_num_cvs": self.sp_place_cvs.value(),
 		}
 
+	def _display_brush(self, mode=None, context=None):
+		self._brush_mode, self._brush_context = mode, context
+		for key, button in (("place", self.btn_brush_place), ("sculpt", self.btn_brush_sculpt),
+							("twist_width", self.btn_brush_twist)):
+			self._display_checked(button, mode == key)
+		if not hasattr(self, "_brush_watch"):
+			self._brush_watch = QtCore.QTimer(self)
+			self._brush_watch.setInterval(250)
+			self._brush_watch.timeout.connect(self._check_layer_brush)
+		if mode and not cmds.about(batch=True):
+			self._brush_watch.start()
+		else:
+			self._brush_watch.stop()
+
+	def _check_layer_brush(self):
+		"""Maya 快捷键可直接退出笔刷。仅在笔刷激活期间同步工具状态及 B 键调径。"""
+		if not getattr(self, "_brush_mode", None):
+			return
+		if not cmds.about(batch=True) and cmds.currentCtx() != self._brush_context:
+			self._display_brush()
+			return
+		ctx = sys.modules.get("ZionHairCardContexts")
+		if ctx and self._brush_mode == "sculpt" and not self.sp_brush_radius.hasFocus():
+			radius = ctx.get_ctx_config()["radius_px"]
+			if abs(radius - self.sp_brush_radius.value()) > .5:
+				previous = self.sp_brush_radius.blockSignals(True)
+				try:
+					self.sp_brush_radius.setValue(radius)
+				finally:
+					self.sp_brush_radius.blockSignals(previous)
+
+	def _stop_layer_brush(self):
+		self._check_layer_brush()
+		if getattr(self, "_brush_mode", None):
+			if not cmds.about(batch=True):
+				cmds.setToolTo("selectSuperContext")
+			self._display_brush()
+
+	def _retarget_layer_brush(self, cfg, target):
+		self._check_layer_brush()
+		mode = getattr(self, "_brush_mode", None)
+		if not mode:
+			return
+		# 切层不改变目标层显隐，也不让按 Maya 选区工作的扭转笔刷继续操作旧层。
+		reason = None
+		if cfg.source_kind != "procedural":
+			reason = "保真层请先转为可编辑发片。"
+		elif mode == "twist_width":
+			reason = "请先在当前层选中发片或引导线。"
+		elif mode == "sculpt":
+			group = mayaio._get_layer_curves_group(target["group"]) if target and target["mesh"] else None
+			if not group:
+				reason = "请先生成引导线。"
+			elif not cmds.getAttr(target["group"] + ".visibility") or not cmds.getAttr(group + ".visibility"):
+				reason = "当前层隐藏了引导线。点击雕刻笔刷可显示并继续。"
+		if reason:
+			self._stop_layer_brush()
+			self.lbl_status.setText(f"「{cfg.name}」已退出笔刷。{reason}")
+		else:
+			self._sync_brush_options_if_loaded()
+
 	def _sync_brush_options_if_loaded(self, *_):
+		if self._syncing_ui or not getattr(self, "_brush_mode", None):
+			return
+		if self.sender() is not self.sp_brush_radius:
+			self._check_layer_brush()
+		cfg = self._current_layer()
+		if not cfg or not self._brush_mode:
+			return
+		if self._brush_mode == "place" and not cmds.objExists(self.le_scalp.text().strip()):
+			self._stop_layer_brush()
+			self.lbl_status.setText(f"「{cfg.name}」已退出直绘，请先拾取头皮。")
+			return
 		try:
-			if cmds.pluginInfo("ZionHairCardContexts", q=True, loaded=True) or cmds.pluginInfo("ZionHairCardContexts.py", q=True, loaded=True):
-				cfg = self._current_layer()
-				mayaio.configure_interactive_brush_session(
-					layer_name=cfg.name if cfg else "Base_Dense",
-					layer_config=cfg,
-					uv_slots=self.uv_slots,
-					scalp_mesh=self.le_scalp.text().strip() or None,
-					proxy_mesh=self.le_proxy.text().strip() or None,
-					proxy_normal_blend=self.sp_proxy_blend.value(),
-					**self._collect_brush_options(),
-				)
-		except Exception:
-			pass
+			mayaio.configure_interactive_brush_session(
+				layer_name=cfg.name, layer_config=cfg, uv_slots=self.uv_slots,
+				scalp_mesh=self.le_scalp.text().strip() or None,
+				proxy_mesh=self.le_proxy.text().strip() or None,
+				proxy_normal_blend=self.sp_proxy_blend.value(),
+				**self._collect_brush_options(),
+			)
+		except Exception as exc:
+			self._stop_layer_brush()
+			self.lbl_status.setText(f"笔刷已退出，设置同步失败。{exc}")
 
 	def _on_brush_stroke_finished(self, msg):
 		self._refresh_layer_list()
@@ -2120,8 +2711,24 @@ class ZionHairCardWindow(QtWidgets.QDialog):
 	def _on_activate_brush(self, brush_mode):
 		try:
 			cfg = self._current_layer()
+			if brush_mode != "select" and cfg and cfg.source_kind != "procedural":
+				raise RuntimeError("保真层保留原始网格。请先从原网格建片，或新增图层进行直绘。")
 			layer_name = cfg.name if cfg else "Base_Dense"
-			mayaio.activate_interactive_brush(
+			if brush_mode == "place":
+				if not cmds.objExists(self.le_scalp.text().strip()):
+					raise RuntimeError("请先在「建片」页拾取头皮模型。")
+				self._save_ui_to_current_layer()
+			elif brush_mode == "sculpt":
+				layer = mayaio._lookup_card_layer(layer_name, mayaio.ROOT_GROUP_NAME)
+				group = mayaio._get_layer_curves_group(layer["group"]) if layer and layer["mesh"] else None
+				if not group:
+					raise RuntimeError("当前层还没有引导线，请先建片或直绘。")
+				# 笔刷只命中可见曲线。显式启动时显示曲线，保留发片和冻结状态。
+				if not cmds.getAttr(layer["group"] + ".visibility") or not cmds.getAttr(group + ".visibility"):
+					mayaio.set_layer_display_state(layer_name, show_curves=True)
+					self._refresh_freeze_state()
+			self._check_layer_brush()
+			context = mayaio.activate_interactive_brush(
 				brush_mode,
 				layer_name,
 				cfg,
@@ -2132,9 +2739,7 @@ class ZionHairCardWindow(QtWidgets.QDialog):
 				brush_options=self._collect_brush_options(),
 				on_change_callback=self._on_brush_stroke_finished,
 			)
-			self.btn_brush_place.setChecked(brush_mode == "place")
-			self.btn_brush_sculpt.setChecked(brush_mode == "sculpt")
-			self.btn_brush_twist.setChecked(brush_mode == "twist_width")
+			self._display_brush(None if brush_mode == "select" else brush_mode, context)
 			tips = {
 				"place": "已激活「头皮直绘发片」：在头皮网格上按住左键拖拽即可直接画出发片曲线。",
 				"sculpt": "已激活「曲线雕刻笔刷」：左键拖拽梳发，按住 B + 左键左右拖动实时调整半径。",
@@ -2143,9 +2748,8 @@ class ZionHairCardWindow(QtWidgets.QDialog):
 			}
 			self.lbl_status.setText(tips.get(brush_mode, "已切换工具。"))
 		except Exception as exc:
-			self.btn_brush_place.setChecked(False)
-			self.btn_brush_sculpt.setChecked(False)
-			self.btn_brush_twist.setChecked(False)
+			self._stop_layer_brush()
+			self._display_brush()
 			QtWidgets.QMessageBox.warning(self, "视口笔刷启动失败", str(exc))
 
 	def _on_toggle_xray_overlay(self, checked):
@@ -2154,72 +2758,25 @@ class ZionHairCardWindow(QtWidgets.QDialog):
 			if not cfg:
 				return
 			cnt = mayaio.refresh_xray_overlay_for_layer(cfg.name, enabled=checked)
-			if checked:
-				self.btn_xray_toggle.setStyleSheet("font-weight: bold; background-color: #2b6cb0; color: white;")
-				self.lbl_status.setText(f"已开启 VP2 X-Ray 置顶显示（{cnt} 条发片曲线）。")
+			if checked and cnt:
+				self.lbl_status.setText(f"「{cfg.name}」已置顶显示 {cnt} 条引导线。")
+			elif checked:
+				self._display_checked(self.btn_xray_toggle, False)
+				self.lbl_status.setText(f"「{cfg.name}」没有可置顶的引导线。")
 			else:
-				self.btn_xray_toggle.setStyleSheet("")
-				self.lbl_status.setText("已关闭 VP2 X-Ray 置顶显示。")
+				self.lbl_status.setText("已关闭引导线置顶。")
 		except Exception as exc:
-			self.btn_xray_toggle.setChecked(False)
-			QtWidgets.QMessageBox.warning(self, "X-Ray 叠加失败", str(exc))
+			self._display_checked(self.btn_xray_toggle, False)
+			self.lbl_status.setText(f"未能显示置顶引导线。{exc}")
 
 	# ------------------------------------------------------------------
 	# Phase 2 单卡覆写、实时 CV 联动、Fill 补片与曲线精修事件槽
 	# ------------------------------------------------------------------
 
-	def _schedule_live_flush(self):
-		if not self._live_flush_timer.isActive():
-			self._live_flush_timer.start()
-
-	def _flush_live_curve_sync(self):
-		if not self._live_sync.active:
-			return
-		dirty = self._live_sync.consume_dirty_indices()
-		if not dirty:
-			return
-		layer_name = self._live_sync.layer_name
-		cfg = next((l for l in self.layers if l.name == layer_name), None)
-		if cfg is None:
-			return
-		self._live_sync.begin_flush()
-		try:
-			scalp = self.le_scalp.text().strip() or None
-			proxy = self.le_proxy.text().strip() or None
-			mayaio.update_cards_inplace(
-				layer_name,
-				dirty,
-				cfg,
-				self.uv_slots,
-				scalp_mesh=scalp,
-				proxy_mesh=proxy,
-				proxy_normal_blend=self.sp_proxy_blend.value(),
-				update_uv0=True,
-			)
-		finally:
-			self._live_sync.end_flush()
-
 	def _on_toggle_live_sync(self, checked):
-		if checked:
-			cfg = self._current_layer()
-			if not cfg:
-				self.btn_live_sync.setChecked(False)
-				return
-			watched = self._live_sync.start(cfg.name)
-			if watched <= 0:
-				self.btn_live_sync.setChecked(False)
-				self.btn_live_sync.setText("视口 CV 实时联动: 关闭")
-				QtWidgets.QMessageBox.information(self, "提示", f"发片层「{cfg.name}」尚未生成源曲线，请先生成发片层。")
-				return
-			self.btn_live_sync.setText(f"视口 CV 实时联动: 开启 ({watched}条)")
-			self.btn_live_sync.setStyleSheet("font-weight: bold; background-color: #2b6cb0; color: white;")
-			self.lbl_status.setText(f"已开启「{cfg.name}」实时 CV 联动，直接拖拽源曲线 CV 即可实时预览发片变化。")
-		else:
-			self._live_sync.stop()
-			self._live_flush_timer.stop()
-			self.btn_live_sync.setText("视口 CV 实时联动: 关闭")
-			self.btn_live_sync.setStyleSheet("")
-			self.lbl_status.setText("已关闭视口 CV 实时联动。")
+		self._live_sync.set_enabled(checked)
+		self._sync_live_layer()
+		self.lbl_status.setText("所有可编辑层自动更新，关闭面板后仍有效。" if checked else "已暂停场景自动更新。")
 
 	def _load_override_dict_to_ui(self, ov):
 		norm = core.normalize_card_override(ov)
@@ -2251,7 +2808,7 @@ class ZionHairCardWindow(QtWidgets.QDialog):
 		ov = mayaio.get_curve_card_override(first_crv)
 		self._load_override_dict_to_ui(ov)
 		total_sel = sum(len(b["curves"]) for b in resolved)
-		self.lbl_status.setText(f"已读取选中单卡覆写（共选中 {total_sel} 张发片，拖动滑块即实时原地热更新）。")
+		self.lbl_status.setText(f"已读取首张发片的参数。拖动滑块会修改选中的 {total_sel} 张发片。")
 
 	def _apply_single_card_override_patch(self, patch):
 		try:
@@ -2265,9 +2822,11 @@ class ZionHairCardWindow(QtWidgets.QDialog):
 				proxy_normal_blend=self.sp_proxy_blend.value(),
 			)
 			if cnt > 0:
-				self.lbl_status.setText(f"已原地热更新 {cnt} 张发片的单卡覆写。")
-		except Exception:
-			pass
+				self.lbl_status.setText(f"已更新选中的 {cnt} 张发片。")
+			else:
+				self.lbl_status.setText("没有可更新的发片，请检查图层类型和冻结状态。")
+		except Exception as exc:
+			self.lbl_status.setText(str(exc))
 
 	def _on_ov_uv_slot_changed(self, _idx):
 		if self._syncing_ui:
@@ -2284,13 +2843,28 @@ class ZionHairCardWindow(QtWidgets.QDialog):
 		if not resolved:
 			QtWidgets.QMessageBox.information(self, "提示", "请先选中一张发片或源曲线作为复制来源。")
 			return
-		self._override_clipboard = mayaio.get_curve_card_override(resolved[0]["curves"][0])
+		batch = resolved[0]
+		self._override_clipboard = mayaio.get_curve_card_override(batch["curves"][0])
+		self._uv_clipboard = dict(self._override_clipboard)
+		meta = mayaio._get_card_meta(batch["layer"]["mesh"]) or {}
+		idx = batch["card_indices"][0]
+		if idx < len(meta.get("card_slot_indices", [])):
+			self._uv_clipboard["uv_slot_index"] = meta["card_slot_indices"][idx]
+			first = meta["card_vertex_ranges"][idx][0]
+			fn, _ = mayaio._get_mesh_fn(batch["layer"]["mesh"])
+			us, vs = fn.getUVs("map1")
+			config = batch["layer"]["config"]
+			flips = config.shell_flips
+			slot = config.shell_slots[0] if config.shell_slots and config.shell_slots[0] >= 0 else self._uv_clipboard["uv_slot_index"]
+			rot = self.uv_slots[slot].rotation if 0 <= slot < len(self.uv_slots) else 0
+			axis = vs if rot in (90, 270) else us
+			self._uv_clipboard["flip_u"] = bool(axis[first] > axis[first+1]) ^ (rot >= 180) ^ bool(flips and flips[0])
 		self._load_override_dict_to_ui(self._override_clipboard)
 		self.lbl_status.setText("已复制选中单卡的覆写参数。")
 
 	def _on_paste_card_override(self):
 		if not self._override_clipboard:
-			QtWidgets.QMessageBox.information(self, "提示", "剪贴板为空，请先点击「复制覆写」。")
+			QtWidgets.QMessageBox.information(self, "提示", "剪贴板为空，请先点击「复制参数」。")
 			return
 		try:
 			cnt = mayaio.apply_override_to_selected_cards(
@@ -2300,9 +2874,9 @@ class ZionHairCardWindow(QtWidgets.QDialog):
 				proxy_mesh=self.le_proxy.text().strip() or None,
 				proxy_normal_blend=self.sp_proxy_blend.value(),
 			)
-			self.lbl_status.setText(f"已将单卡覆写粘贴并热更新到 {cnt} 张发片。")
+			self.lbl_status.setText(f"已将参数粘贴到 {cnt} 张发片。")
 		except Exception as exc:
-			QtWidgets.QMessageBox.warning(self, "粘贴覆写失败", str(exc))
+			QtWidgets.QMessageBox.warning(self, "粘贴参数失败", str(exc))
 
 	def _on_reset_card_override(self):
 		try:
@@ -2332,94 +2906,115 @@ class ZionHairCardWindow(QtWidgets.QDialog):
 		except Exception as exc:
 			QtWidgets.QMessageBox.warning(self, "对齐头皮法线失败", str(exc))
 
+	def _close_fill_popup(self, scene_changed=False):
+		if scene_changed:
+			# 文件已经切换，旧预览的撤销逻辑不能操作新场景中的同名节点。
+			self._fill_session = None
+		if self._fill_popup is not None and isValid(self._fill_popup):
+			self._fill_popup.reject()
+		self._fill_popup = self._fill_session = None
+
 	def _on_open_fill_popup(self):
+		self._close_fill_popup()
 		try:
 			cfg = self._current_layer()
 			if not cfg:
 				return
 			resolved = mayaio.resolve_selected_cards_and_curves()
-			target_batch = next((b for b in resolved if b["layer"]["config"].name == cfg.name), None)
-			if target_batch is None and resolved:
-				target_batch = resolved[0]
-				cfg = target_batch["layer"]["config"]
-			guide_curves = target_batch["curves"] if target_batch else []
-			if len(guide_curves) < 2:
-				raise RuntimeError("请先至少选中 2 条发片源曲线（或 2 张发片）再执行曲线间插值补片。")
+			batch = next((b for b in resolved if b["layer"]["config"].name == cfg.name), None)
+			if batch is None and resolved:
+				batch = resolved[0]
+			if not batch or len(batch["curves"]) < 2:
+				raise RuntimeError("请在同一层至少选中两条引导线或两张发片。")
+			if batch["layer"]["preserve_mesh"]:
+				raise RuntimeError("保真层请先创建可编辑副本，再进行补片。")
 
-			if self._fill_popup is not None and isValid(self._fill_popup):
-				self._fill_popup.close()
+			# 弹窗是非模态的。后续切层、改名不能改变预览归属或清理其他对象。
+			group = batch["layer"]["group"]
+			cfg = batch["layer"]["config"]
+			group_id = cmds.ls(group, uuid=True)[0]
+			guide_ids = cmds.ls(batch["curves"], uuid=True)
+			sess = self._fill_session = {"created_ids": []}
 
-			self._fill_session = {
-				"layer_name": cfg.name,
-				"layer_config": cfg,
-				"guide_curves": list(guide_curves),
-				"created_curves": [],
-			}
+			def _options():
+				layer = (cmds.ls(group_id, long=True) or [None])[0]
+				if not layer:
+					raise RuntimeError("原图层已移除，无法继续补片。")
+				return dict(
+					scalp_mesh=mayaio._resolve_message_link(layer, mayaio.MSG_ATTR_SCALP),
+					proxy_mesh=mayaio._resolve_message_link(layer, mayaio.MSG_ATTR_PROXY),
+					proxy_normal_blend=mayaio._get_json_attr(layer, "zionProxyBlend") or 0.,
+				)
+
+			@contextmanager
+			def _preserve_selection(label):
+				selection = cmds.ls(selection=True, long=True) or []
+				with edit.undo_chunk(label):
+					try:
+						yield
+					finally:
+						items = cmds.ls(selection, long=True) or []
+						if items:
+							cmds.select(items, replace=True)
+						else:
+							cmds.select(clear=True)
 
 			def _apply_fill(count, mode, collide, offset_cm):
-				sess = self._fill_session
-				if not sess:
-					return ""
-				res = mayaio.fill_cards_between_selected_curves(
-					sess["layer_name"],
-					sess["layer_config"],
-					self.uv_slots,
-					fill_count=count,
-					mode=mode,
-					blend_overrides=self.cb_fill_blend_ov.isChecked(),
-					collide_scalp=collide,
-					collide_offset_cm=offset_cm,
-					scalp_mesh=self.le_scalp.text().strip() or None,
-					proxy_mesh=self.le_proxy.text().strip() or None,
-					proxy_normal_blend=self.sp_proxy_blend.value(),
-					guide_curves=sess["guide_curves"],
-					replace_curves=sess["created_curves"],
-				)
-				sess["created_curves"] = res["created_curves"]
+				if self._fill_session is not sess:
+					return
+				guides = cmds.ls(guide_ids, long=True) or []
+				if len(guides) != len(guide_ids):
+					raise RuntimeError("原引导线已移除，请取消预览后重新选择。")
+				with _preserve_selection("ZionFillPreview"):
+					res = mayaio.fill_cards_between_selected_curves(
+						cfg.name, cfg, self.uv_slots, fill_count=count, mode=mode,
+						blend_overrides=self.cb_fill_blend_ov.isChecked(),
+						collide_scalp=collide, collide_offset_cm=offset_cm,
+						guide_curves=guides, replace_curves=cmds.ls(sess["created_ids"], long=True),
+						**_options(),
+					)
+					# 撤销一次调数可能让上一次预览重新出现，保留会话内的全部 UUID。
+					sess["created_ids"].extend(cmds.ls(res["created_curves"], uuid=True))
 				self._refresh_layer_list()
 				self._update_hud_stats()
-				msg = f"已插入 {len(res['created_curves'])} 片（当前层共 {res['stats']['cards']} 片）"
+				msg = f"「{cfg.name}」预览新增 {len(res['created_curves'])} 张，共 {res['stats']['cards']} 张。"
 				self.lbl_status.setText(msg)
 				return msg
 
 			def _cancel_fill():
-				sess = self._fill_session
-				if not sess:
+				if self._fill_session is not sess:
 					return
-				for c in sess["created_curves"]:
-					if c and cmds.objExists(c):
-						cmds.delete(c)
-				sess["created_curves"] = []
-				mayaio.build_or_rebuild_layer(
-					sess["layer_config"],
-					self.uv_slots,
-					strands=None,
-					scalp_mesh=self.le_scalp.text().strip() or None,
-					proxy_mesh=self.le_proxy.text().strip() or None,
-					proxy_normal_blend=self.sp_proxy_blend.value(),
-				)
-				self._refresh_layer_list()
-				self._update_hud_stats()
-				self.lbl_status.setText("已取消插值补片并还原。")
+				preview = cmds.ls(sess["created_ids"], long=True) or []
+				if not preview:
+					return
+				try:
+					opts = _options()
+					with _preserve_selection("ZionCancelFill"):
+						cmds.delete(preview)
+						mayaio.build_or_rebuild_layer(cfg, self.uv_slots, **opts)
+					self._refresh_layer_list()
+					self._update_hud_stats()
+					self.lbl_status.setText(f"已取消「{cfg.name}」补片预览。")
+				except RuntimeError as exc:
+					self.lbl_status.setText(str(exc))
+					cmds.warning(str(exc))
 
-			init_msg = _apply_fill(
-				self.sp_fill_count.value(),
-				self.cmb_fill_mode.currentData(),
-				self.cb_fill_collide.isChecked(),
-				self.sp_fill_offset.value(),
-			)
-			self._fill_popup = FillCountPopup(
-				self.sp_fill_count.value(),
-				self.cmb_fill_mode.currentData(),
-				self.cb_fill_collide.isChecked(),
-				self.sp_fill_offset.value(),
-				apply_callback=_apply_fill,
-				cancel_callback=_cancel_fill,
-				parent=self,
-			)
-			self._fill_popup.lbl_info.setText(init_msg)
+			def _finished(result):
+				if self._fill_session is not sess:
+					return
+				if result == QtWidgets.QDialog.Accepted:
+					count = len(cmds.ls(sess["created_ids"], long=True) or [])
+					self.lbl_status.setText(f"「{cfg.name}」已保留 {count} 张补片。")
+				self._fill_popup = self._fill_session = None
+
+			values = (self.sp_fill_count.value(), self.cmb_fill_mode.currentData(),
+					  self.cb_fill_collide.isChecked(), self.sp_fill_offset.value())
+			self._fill_popup = FillCountPopup(*values, apply_callback=_apply_fill, cancel_callback=_cancel_fill, parent=self)
+			self._fill_popup.finished.connect(_finished)
+			self._fill_popup.lbl_info.setText(_apply_fill(*values))
 			self._fill_popup.show()
 		except Exception as exc:
+			self._close_fill_popup()
 			QtWidgets.QMessageBox.warning(self, "插值补片失败", str(exc))
 
 	def _on_mirror_selected_curves(self):
@@ -2477,24 +3072,94 @@ class ZionHairCardWindow(QtWidgets.QDialog):
 		total_cards = sum(int(l["stats"].get("cards", 0)) for l in scene_layers)
 		total_tris = sum(int(l["stats"].get("triangles", 0)) for l in scene_layers)
 		budget = int(self.spec_data["lod_presets"]["LOD0"]["budget_tris_max"])
-		self.lbl_hud_stats.setText(f"已生成层: {len(scene_layers)} | 发片数: {total_cards} | 总三角面: {total_tris:,} / {budget:,} (LOD0)")
+		self.lbl_hud_stats.setText(f"{len(scene_layers)} 层    {total_cards:,} 片    {total_tris:,} / {budget:,} 三角面")
+		over = total_tris > budget
+		if self.prog_budget.property("over") != over:
+			self.prog_budget.setProperty("over", over)
+			self.prog_budget.style().polish(self.prog_budget)
+		self.prog_budget.setToolTip(f"LOD0 预算使用率 {total_tris / max(1, budget):.1%}")
 		self.prog_budget.setMaximum(budget)
 		self.prog_budget.setValue(min(budget, total_tris))
 
 	# ------------------------------------------------------------------
-	# Phase 0 外部桥接事件槽
+	# 内置建片与精修
 	# ------------------------------------------------------------------
 
-	def _on_launch_external(self, plugin_key):
-		try:
-			adapters.launch_external_plugin(plugin_key)
-			self._refresh_plugin_bridge_status()
-			self.lbl_status.setText(f"已打开外部精修插件: {plugin_key}")
-		except Exception as exc:
-			QtWidgets.QMessageBox.warning(self, "启动外部插件失败", str(exc))
+	def _show_refine_tab(self):
+		self.btn_layers.setChecked(False)
+		self.tabs.setCurrentIndex(1)
+		self.sub_tabs_geo.setCurrentIndex(0)
+		self.sub_tabs_geo.currentWidget().verticalScrollBar().setValue(0)
 
+	def _on_native_place(self):
+		if not cmds.objExists(self.le_scalp.text().strip()):
+			self.lbl_status.setText("直绘前，请在视口选中头皮网格，再点头皮右侧的「拾取」。")
+			self.btn_pick_scalp.setFocus()
+			return
+		self._on_activate_brush("place")
+		if getattr(self, "_brush_mode", None) == "place":
+			self._show_refine_tab()
+
+	def _on_native_create(self, source_type):
+		try:
+			self._save_ui_to_current_layer()
+			cfg = self._current_layer()
+			separate = self.cb_native_separate.isChecked()
+			results = mayaio.create_editable_layers(
+				cfg, self.uv_slots, source_type, separate=separate,
+				reserved_names=[l.name for l in self.layers if separate or l is not cfg],
+				scalp_mesh=self.le_scalp.text().strip() or None,
+				proxy_mesh=self.le_proxy.text().strip() or None,
+				proxy_normal_blend=self.sp_proxy_blend.value(),
+			)
+			self._lod_meshes = {}
+			for result in results:
+				built = result["config"]
+				if built.name == cfg.name:
+					self.layers[self.current_layer_idx] = built
+				else:
+					self.layers.append(built)
+			self.current_layer_idx = self.layers.index(results[0]["config"])
+			self._refresh_layer_list()
+			self._load_layer_to_ui()
+			self._update_hud_stats()
+			self._on_native_edit()
+			count = sum(item["stats"]["cards"] for item in results)
+			self.lbl_status.setText(f"已生成 {len(results)} 层共 {count} 片。拖动「{self._current_layer().name}」的引导线 CV 即可精修。")
+		except Exception as exc:
+			QtWidgets.QMessageBox.warning(self, "建片失败", str(exc))
+
+	def _on_native_edit(self):
+		cfg = self._current_layer()
+		if not cfg:
+			return
+		layer = next((l for l in mayaio.list_scene_layers() if l["config"].name == cfg.name), None)
+		if not layer or layer["preserve_mesh"]:
+			self.lbl_status.setText("请先用曲线或网格建片。保真层请从原网格创建可编辑副本。")
+			return
+		group = mayaio._get_layer_curves_group(layer["group"])
+		guides = mayaio.ordered_layer_guides(group, layer["mesh"]) if group else []
+		if not guides:
+			self.lbl_status.setText("当前层没有可编辑引导线。")
+			return
+		# 从发片面进入精修时保留对应的引导线，未选择本层发片才退回首根。
+		selected = next((b["curves"] for b in mayaio.resolve_selected_cards_and_curves()
+						 if b["layer"]["group"] == layer["group"]), None)
+		self._show_refine_tab()
+		mayaio.set_layer_display_state(cfg.name, show_cards=True, show_curves=True)
+		if not cmds.about(batch=True):
+			cmds.setToolTo("selectSuperContext")
+		self._display_brush()
+		active = selected or guides[:1]
+		cmds.select(active, replace=True)
+		self._load_override_dict_to_ui(mayaio.get_curve_card_override(active[0]))
+		self._sync_live_layer()
+		self.lbl_status.setText(f"「{cfg.name}」已选中 {len(active)} 条引导线。可拖动 CV，或选发片面调整宽度与扭转。")
+
+	# 旧场景兼容，仅在主动导入或导出时加载适配层。
 	def _on_ingest_external_selected(self):
 		try:
+			from Modeling import ZionHairCardAdapters as adapters
 			self._save_ui_to_current_layer()
 			cfg = self._current_layer()
 			if not cfg:
@@ -2523,6 +3188,7 @@ class ZionHairCardWindow(QtWidgets.QDialog):
 
 	def _on_ingest_all_hcc(self):
 		try:
+			from Modeling import ZionHairCardAdapters as adapters
 			self._save_ui_to_current_layer()
 			cfg = self._current_layer()
 			scalp = self.le_scalp.text().strip() or None
@@ -2568,12 +3234,13 @@ class ZionHairCardWindow(QtWidgets.QDialog):
 
 	def _on_export_curves_for_external(self):
 		try:
+			from Modeling import ZionHairCardAdapters as adapters
 			cfg = self._current_layer()
 			if not cfg:
 				return
 			scalp = self.le_scalp.text().strip() or None
 			grp, crvs = adapters.export_layer_curves_for_external(cfg.name, scalp_mesh=scalp, select_exported=True)
-			self.lbl_status.setText(f"已送出 {len(crvs)} 条曲线至 {grp}（已选中，可直接点击 GS CurveCard 或 HCC Convert Curves）。")
+			self.lbl_status.setText(f"已送出 {len(crvs)} 条曲线至 {grp}，已选中独立曲线副本。")
 		except Exception as exc:
 			QtWidgets.QMessageBox.warning(self, "送出曲线失败", str(exc))
 
@@ -2606,25 +3273,39 @@ class ZionHairCardWindow(QtWidgets.QDialog):
 			QtWidgets.QMessageBox.information(self, "未识别到发束", "当前阈值下未检测到有效发束岛，请适当降低 Alpha 阈值或更换贴图。")
 			return
 		self.uv_slots = detected
+		mayaio.save_scene_atlas(self.uv_slots)
 		if cfg:
 			cfg.uv_slot_indices = list(range(len(self.uv_slots)))
 		self._refresh_uv_table_and_canvas(reset_merge=True)
 		self.lbl_status.setText(f"已从贴图 Alpha 自动识别 {len(self.uv_slots)} 个发束 UV 槽位（Shift 划线可合并碎壳）。")
 
+	def _on_uv_row_changed(self, row, *_):
+		if not self._syncing_ui and 0 <= row < len(self.uv_slots):
+			self.uv_canvas._selected_idx = row
+			self.uv_canvas.update()
+
 	def _on_canvas_slot_clicked(self, idx):
 		if not (0 <= idx < len(self.uv_slots)):
 			return
-		self.tbl_uv_slots.selectRow(idx)
+		self.tbl_uv_slots.setCurrentCell(idx, 0)
 		if self.cb_click_assign_uv.isChecked():
-			cnt = mayaio.reassign_selected_faces_uv_slot(
-				self.uv_slots[idx],
-				root_at_top_maya=self.cb_root_top.isChecked(),
-			)
-			if cnt > 0:
-				self.lbl_status.setText(f"已单击将选中发片（{cnt} 个 UV 点）赋给槽位「{self.uv_slots[idx].name}」。")
+			self._assign_uv_slot(idx)
+
+	def _on_uv_boxes(self, slots):
+		cfg = self._current_layer()
+		if cfg:
+			cfg.uv_slot_indices = [i for i in cfg.uv_slot_indices if i < len(slots)]
+			cfg.uv_slot_indices.extend(range(len(self.uv_slots), len(slots)))
+		self.uv_slots = list(slots)
+		mayaio.save_scene_atlas(self.uv_slots)
+		self._refresh_uv_table_and_canvas()
+		self.lbl_status.setText("槽位边界已更新。重建图层即可应用到已有发片。")
 
 	def _on_canvas_slots_merged(self, merged_slots):
+		self.uv_canvas._undo_slots.clear()
+		self.uv_canvas._redo_slots.clear()
 		self.uv_slots = list(merged_slots)
+		mayaio.save_scene_atlas(self.uv_slots)
 		cfg = self._current_layer()
 		if cfg:
 			cfg.uv_slot_indices = list(range(len(self.uv_slots)))
@@ -2657,10 +3338,15 @@ class ZionHairCardWindow(QtWidgets.QDialog):
 			return
 		self._save_ui_to_current_layer()
 		self.current_layer_idx = row
+		self.lbl_status.setText(f"已切换到「{self._current_layer().name}」。单卡参数作用于 Maya 当前选区。")
 		self._load_layer_to_ui()
+		self._sync_live_layer()
 
 	def _on_add_layer(self):
+		self._save_ui_to_current_layer()
 		idx = len(self.layers) + 1
+		while cmds.objExists(f"Layer_{idx:02d}") or any(l.name == f"Layer_{idx:02d}" for l in self.layers):
+			idx += 1
 		new_cfg = core.CardLayerConfig(name=f"Layer_{idx:02d}", role="Mid", layer_depth=0.5)
 		self.layers.append(new_cfg)
 		self.current_layer_idx = len(self.layers) - 1
@@ -2674,7 +3360,20 @@ class ZionHairCardWindow(QtWidgets.QDialog):
 		self._save_ui_to_current_layer()
 		cloned = core.CardLayerConfig.from_dict(cur.to_dict())
 		cloned.name = f"{cur.name}_Copy"
-		cloned.seed = cur.seed + 17
+		i = 2
+		while cmds.objExists(cloned.name) or any(l.name == cloned.name for l in self.layers):
+			cloned.name = f"{cur.name}_Copy{i}"
+			i += 1
+		layer = next((l for l in mayaio.list_scene_layers() if l["config"].name == cur.name), None)
+		if layer:
+			try:
+				cloned = edit.duplicate_layer(dict(layer, config=cur), cloned.name, self.uv_slots,
+					scalp_mesh=self.le_scalp.text().strip() or None,
+					proxy_mesh=self.le_proxy.text().strip() or None, proxy_normal_blend=self.sp_proxy_blend.value())
+			except Exception as exc:
+				self.lbl_status.setText(str(exc))
+				return
+			self._lod_meshes = {}
 		self.layers.append(cloned)
 		self.current_layer_idx = len(self.layers) - 1
 		self._refresh_layer_list()
@@ -2683,7 +3382,9 @@ class ZionHairCardWindow(QtWidgets.QDialog):
 	def _on_del_layer(self):
 		if len(self.layers) <= 1:
 			return
-		self.layers.pop(self.current_layer_idx)
+		removed = self.layers.pop(self.current_layer_idx)
+		self._binding_drafts.pop(removed.name, None)
+		self.lbl_status.setText(f"已从列表移除「{removed.name}」。场景中已有的网格仍参与全层操作和导出。")
 		self.current_layer_idx = max(0, self.current_layer_idx - 1)
 		self._refresh_layer_list()
 		self._load_layer_to_ui()
@@ -2727,6 +3428,11 @@ class ZionHairCardWindow(QtWidgets.QDialog):
 			cfg = self._current_layer()
 			if not cfg:
 				return
+			if cfg.root_contact and not self.le_scalp.text().strip():
+				raise RuntimeError("使用根部贴合前，请先拾取头皮。")
+			if cfg.source_kind != "procedural":
+				self.lbl_status.setText("已保留原始网格。如需重建，请选中原网格并使用「网格转片」。")
+				return
 			scalp = self.le_scalp.text().strip() or None
 			proxy = self.le_proxy.text().strip() or None
 			_, stats = mayaio.build_or_rebuild_layer(
@@ -2745,27 +3451,28 @@ class ZionHairCardWindow(QtWidgets.QDialog):
 
 	def _on_rebuild_all(self):
 		self._save_ui_to_current_layer()
-		scalp = self.le_scalp.text().strip() or None
-		proxy = self.le_proxy.text().strip() or None
+		scene = {layer["config"].name: layer for layer in mayaio.list_scene_layers()}
 		rebuilt = 0
+		failed = []
 		for cfg in self.layers:
-			if getattr(cfg, "source_kind", "procedural") != "procedural":
+			layer = scene.get(cfg.name)
+			if not layer or layer["preserve_mesh"] or cfg.source_kind != "procedural":
 				continue
 			try:
+				scalp, proxy, blend = self._target_binding(cfg.name, layer)
 				mayaio.build_or_rebuild_layer(
-					cfg,
-					self.uv_slots,
-					strands=None,
-					scalp_mesh=scalp,
-					proxy_mesh=proxy,
-					proxy_normal_blend=self.sp_proxy_blend.value(),
+					cfg, self.uv_slots, strands=None,
+					scalp_mesh=scalp or None, proxy_mesh=proxy or None, proxy_normal_blend=blend,
 				)
 				rebuilt += 1
-			except Exception:
-				continue
+			except Exception as exc:
+				failed.append(f"「{cfg.name}」{exc}")
 		self._refresh_layer_list()
 		self._update_hud_stats()
-		self.lbl_status.setText(f"已无损重建 {rebuilt} 个程序化发片层（外部精修层保持原样）。")
+		msg = f"已按各层的头皮和代理设置重建 {rebuilt} 个程序化发片层。"
+		if failed:
+			msg += f"有 {len(failed)} 层失败。{failed[0]}"
+		self.lbl_status.setText(msg)
 
 	def _on_uv_table_edited(self, item):
 		if self._syncing_ui:
@@ -2774,14 +3481,34 @@ class ZionHairCardWindow(QtWidgets.QDialog):
 		if not (0 <= r < len(self.uv_slots)):
 			return
 		sl = self.uv_slots[r]
-		try:
-			sl.name = self.tbl_uv_slots.item(r, 1).text().strip() or sl.name
-			sl.u_min = max(0.0, min(1.0, float(self.tbl_uv_slots.item(r, 2).text())))
-			sl.u_max = max(sl.u_min + 1e-3, min(1.0, float(self.tbl_uv_slots.item(r, 3).text())))
-			sl.weight = max(0.01, float(self.tbl_uv_slots.item(r, 4).text()))
-			sl.width_hint = max(0.05, float(self.tbl_uv_slots.item(r, 5).text()))
-		except (ValueError, AttributeError):
-			pass
+		col = item.column()
+		if col:
+			key = ("", "name", "u_min", "u_max", "weight", "width_hint", "v_min", "v_max", "rotation", "udim")[col]
+			try:
+				value = item.text().strip()
+				if col in (8, 9):
+					value = int(value)
+					if (col == 8 and value not in (0, 90, 180, 270)) or (col == 9 and not 1001 <= value <= 1999):
+						raise ValueError()
+				elif col != 1:
+					value = float(value)
+					if not np.isfinite(value) or value <= 0 and col in (4, 5):
+						raise ValueError()
+				elif not value:
+					raise ValueError()
+				proposed = dict(sl.to_dict(), **{key: value})
+				if not (0 <= proposed["u_min"] < proposed["u_max"] <= 1 and 0 <= proposed["v_min"] < proposed["v_max"] <= 1):
+					raise ValueError()
+				setattr(sl, key, value)
+				self.uv_canvas.set_data(self.uv_slots, selected_idx=r, reset_merge=True)
+				self.uv_canvas._undo_slots.clear()
+				self.uv_canvas._redo_slots.clear()
+				if col in (8, 9):
+					self.lbl_status.setText("槽内旋转支持 0 / 90 / 180 / 270°。MetaHuman 根梢和 UV 范围检查建议使用 0°、1001。")
+			except ValueError:
+				self._refresh_uv_table_and_canvas()
+				self.lbl_status.setText("请检查槽位边界、旋转角度和 UDIM（1001–1999）。")
+				return
 		cfg = self._current_layer()
 		if cfg:
 			active = []
@@ -2791,6 +3518,7 @@ class ZionHairCardWindow(QtWidgets.QDialog):
 					active.append(row_i)
 			cfg.uv_slot_indices = active
 		self.uv_canvas.set_data(self.uv_slots, active_indices=(cfg.uv_slot_indices if cfg else []), selected_idx=r)
+		mayaio.save_scene_atlas(self.uv_slots)
 
 	def _on_quick_split_uv(self, count):
 		step = 1.0 / float(count)
@@ -2798,6 +3526,7 @@ class ZionHairCardWindow(QtWidgets.QDialog):
 			core.UVSlot(name=f"Strip_{i + 1}", u_min=i * step, v_min=0.0, u_max=(i + 1) * step, v_max=1.0, weight=1.0, width_hint=2.0 - i * (1.5 / max(1, count - 1)))
 			for i in range(count)
 		]
+		mayaio.save_scene_atlas(self.uv_slots)
 		cfg = self._current_layer()
 		if cfg:
 			cfg.uv_slot_indices = list(range(count))
@@ -2807,7 +3536,7 @@ class ZionHairCardWindow(QtWidgets.QDialog):
 		path, _ = QtWidgets.QFileDialog.getOpenFileName(self, "选择发片贴图", "", "Images (*.png *.tga *.jpg *.tif *.exr)")
 		if path:
 			self.uv_canvas.load_texture(path)
-			self.lbl_status.setText(f"已加载发片贴图：{os.path.basename(path)}（可直接点击「Alpha 自动识别槽位」）")
+			self.lbl_status.setText(f"已加载发片贴图：{os.path.basename(path)}（可直接点击「Alpha 识别」）")
 
 	def _on_assign_preview_shader(self):
 		meshes = self._all_layer_meshes()
@@ -2815,7 +3544,7 @@ class ZionHairCardWindow(QtWidgets.QDialog):
 			QtWidgets.QMessageBox.information(self, "提示", "场景中尚未生成或接管发片网格。")
 			return
 		mayaio.assign_preview_shader(meshes, texture_path=self.uv_canvas.texture_path(), use_embedded_alpha=True)
-		self.lbl_status.setText("已为当前发片层赋予双面实时预览材质。")
+		self.lbl_status.setText("已为全部发片层赋予双面实时预览材质。")
 
 	def _on_save_uv_preset(self):
 		path, _ = QtWidgets.QFileDialog.getSaveFileName(self, "保存 UV 图集预设", "", "JSON (*.json)")
@@ -2830,9 +3559,11 @@ class ZionHairCardWindow(QtWidgets.QDialog):
 			with open(path, "r", encoding="utf-8") as f:
 				data = json.load(f)
 			self.uv_slots = [core.UVSlot.from_dict(d) for d in data]
+			mayaio.save_scene_atlas(self.uv_slots)
 			self._refresh_uv_table_and_canvas(reset_merge=True)
 
 	def _on_transfer_normals(self):
+		self._live_sync.flush()
 		meshes = self._all_layer_meshes()
 		if not meshes:
 			return
@@ -2843,6 +3574,11 @@ class ZionHairCardWindow(QtWidgets.QDialog):
 			blend_weight=self.sp_proxy_blend.value(),
 			lock_normals=True,
 		)
+		for layer in mayaio.list_scene_layers():
+			if layer["mesh"] and not layer["preserve_mesh"]:
+				mayaio._set_json_attr(layer["group"], "zionProxyBlend", self.sp_proxy_blend.value())
+				mayaio._connect_message_link(self.le_proxy.text().strip() or None, layer["group"], mayaio.MSG_ATTR_PROXY)
+		mayaio.mark_layers_changed()
 		self.lbl_status.setText("已完成头壳法线传递并锁定全部发片法线。")
 
 	def _on_toggle_normals(self, checked):
@@ -2850,39 +3586,138 @@ class ZionHairCardWindow(QtWidgets.QDialog):
 
 	def _on_refresh_vertex_colors(self):
 		self._save_ui_to_current_layer()
-		vc_key = self.cmb_vc_preset.currentData()
-		vmap = self.spec_data.get("vertex_color_presets", {}).get(vc_key, {})
-		for l in mayaio.list_scene_layers():
-			if l.get("mesh"):
-				cfg = l["config"]
-				if vmap:
-					cfg.vertex_color_map = dict(vmap)
-				mayaio.refresh_vertex_colors(l["mesh"], cfg)
-		self.lbl_status.setText(f"已按「{vc_key}」刷新全部发片顶点色。")
+		maps = {cfg.name: cfg.vertex_color_map for cfg in self.layers}
+		count = 0
+		for layer in mayaio.list_scene_layers():
+			if not layer.get("mesh"):
+				continue
+			# 颜色按各层选择的映射刷新，拓扑仍用已生成网格对应的配置。
+			cfg = layer["config"]
+			mapping = maps.get(cfg.name, cfg.vertex_color_map)
+			changed = mapping != cfg.vertex_color_map
+			cfg.vertex_color_map = dict(mapping)
+			mayaio.refresh_vertex_colors(layer["mesh"], cfg)
+			if changed:
+				data = mayaio._get_json_attr(layer["group"], mayaio.CONFIG_ATTR)
+				data["vertex_color_map"] = cfg.vertex_color_map
+				mayaio._set_json_attr(layer["group"], mayaio.CONFIG_ATTR, data)
+				mayaio.mark_layers_changed()
+			count += 1
+		self.lbl_status.setText(f"已按各层的通道设置刷新 {count} 个发片层的顶点色。")
 
 	def _on_toggle_vcolors(self, checked):
 		mayaio.toggle_vertex_color_display(self._all_layer_meshes(), show=checked)
 
 	def _on_reassign_selected_uv(self):
-		idx = self.uv_canvas._selected_idx
+		self._assign_uv_slot(self.uv_canvas._selected_idx, allow_external_faces=True)
+
+	@staticmethod
+	def _uv_assignment_targets(selection, allow_external_faces):
+		# 只按场景注册的网格和引导线识别发片，绝不把整个 Maya 选区转换为面。
+		meshes = {}
+		guide_groups = []
+		for layer in mayaio.list_scene_layers():
+			mesh = layer.get("mesh")
+			if not mesh:
+				continue
+			_, dag = mayaio._get_mesh_fn(mesh)
+			shape = dag.fullPathName()
+			meshes[shape] = meshes[shape.rsplit("|", 1)[0]] = layer
+			if not layer["preserve_mesh"]:
+				group = mayaio._get_layer_curves_group(layer["group"])
+				if group:
+					guide_groups.append(group + "|")
+
+		editable = skipped = False
+		faces = {}
+		guide_groups = tuple(guide_groups)
+		for item in selection:
+			node, _, component = item.partition(".")
+			layer = meshes.get(node)
+			if (layer and not layer["preserve_mesh"]) or node.startswith(guide_groups):
+				editable = True
+				continue
+			if not layer and not (allow_external_faces and component.startswith("f[")):
+				skipped = True
+				continue
+			# 保真层允许选整张网格。场景中的其它对象只能从显式按钮传入具体面。
+			mesh = layer["mesh"] if layer else node
+			if not component:
+				faces[mesh] = None
+				continue
+			indices = faces.setdefault(mesh, set())
+			if indices is None:
+				continue
+			parts = [item] if component.startswith("f[") else cmds.polyListComponentConversion(item, toFace=True)
+			if parts:
+				for face in cmds.ls(parts, long=True, flatten=True) or []:
+					indices.add(int(face.rsplit(".f[", 1)[1].rstrip("]")))
+		return editable, faces, skipped
+
+	def _assign_uv_slot(self, idx, allow_external_faces=False):
 		if not (0 <= idx < len(self.uv_slots)):
+			self.lbl_status.setText("请先在图集或表格中选择一个 UV 槽位。")
 			return
-		cnt = mayaio.reassign_selected_faces_uv_slot(self.uv_slots[idx], root_at_top_maya=self.cb_root_top.isChecked())
-		self.lbl_status.setText(f"已将选中面（{cnt} 个 UV 点）重映射至槽位「{self.uv_slots[idx].name}」。")
+		slot = self.uv_slots[idx]
+		selection = cmds.ls(selection=True, long=True)
+		if not selection:
+			self.lbl_status.setText(f"已选槽位「{slot.name}」。请在视口选择发片、引导线或网格面。")
+			return
+		editable, faces, skipped = self._uv_assignment_targets(selection, allow_external_faces)
+		messages = []
+		if editable:
+			# 可编辑层写入曲线覆写，重建和生成 LOD 时沿用该槽位。
+			self._apply_single_card_override_patch({"uv_slot_index": idx})
+			messages.append(self.lbl_status.text())
+		if faces:
+			count = 0
+			for mesh, indices in faces.items():
+				fn, _ = mayaio._get_mesh_fn(mesh)
+				count += mayaio._remap_faces_uv_to_slot(fn, range(fn.numPolygons) if indices is None else indices, slot)
+			if count:
+				mayaio.mark_layers_changed()
+				messages.append(f"已将 {count} 个 UV 点映射到「{slot.name}」。")
+			else:
+				messages.append("所选面没有可分配的 map1 UV。")
+		if skipped:
+			messages.append("已跳过其它对象。外部网格请选具体面后点击「赋给选中面」。")
+		self.lbl_status.setText("".join(messages))
+
+	def _generate_lods(self, group):
+		return mayaio.generate_lod_meshes(
+			lod_group=group, scalp_mesh=self.le_scalp.text().strip() or None,
+			proxy_mesh=self.le_proxy.text().strip() or None,
+			proxy_normal_blend=self.sp_proxy_blend.value(),
+			lod_presets=self.spec_data.get("lod_presets"), uv_slots=self.uv_slots,
+			preserve_external_lod0=self.cb_preserve_ext_lod0.isChecked(),
+		)
+
+	@contextmanager
+	def _export_lods(self):
+		self._live_sync.flush()
+		if not self.cb_include_lods.isChecked() or not self._lod_meshes or self.cmb_export_mode.currentData() == "groom_cards":
+			yield None
+		elif self._lod_revision == mayaio.layer_revision() and all(cmds.objExists(info["mesh"]) for info in self._lod_meshes.values()):
+			yield self._lod_meshes
+		else:
+			# 源层在生成 LOD 后有修改，导出使用临时快照，保留场景里的旧副本。
+			group = cmds.group(empty=True, name="ZionExportLODs#")
+			try:
+				lods = self._generate_lods(group)
+				if not lods:
+					raise RuntimeError("未能从当前发片生成导出用 LOD。")
+				yield lods
+			finally:
+				if cmds.objExists(group):
+					cmds.delete(group)
 
 	def _on_generate_lods(self):
 		try:
-			self._lod_meshes = mayaio.generate_lod_meshes(
-				scalp_mesh=self.le_scalp.text().strip() or None,
-				proxy_mesh=self.le_proxy.text().strip() or None,
-				proxy_normal_blend=self.sp_proxy_blend.value(),
-				lod_presets=self.spec_data.get("lod_presets"),
-				uv_slots=self.uv_slots,
-				preserve_external_lod0=self.cb_preserve_ext_lod0.isChecked(),
-			)
+			self._lod_meshes = self._generate_lods(mayaio.LOD_GROUP_NAME)
+			self._lod_revision = mayaio.layer_revision()
 			desc = " | ".join(f"{k}: {v['triangles']:,} Tris" for k, v in self._lod_meshes.items())
-			self.lbl_lod_info.setText(f"已生成：{desc}")
-			self.lbl_status.setText("已生成 MetaHuman LOD0 / LOD1 / LOD2 网格组。")
+			self.lbl_lod_info.setText(f"已生成  {desc}" if desc else "当前没有可生成 LOD 的发片层。")
+			self.lbl_status.setText("已生成 LOD 网格组。" if desc else "请先建片。")
 		except Exception as exc:
 			QtWidgets.QMessageBox.warning(self, "LOD 生成失败", str(exc))
 
@@ -2891,9 +3726,17 @@ class ZionHairCardWindow(QtWidgets.QDialog):
 		if path:
 			self.le_fbx_out.setText(path)
 
+	def _reset_report(self, *_):
+		self.tbl_report.setRowCount(0)
+		self.tbl_report.reflow()
+		self.lbl_report_summary.setText("导出前会自动检查，也可提前查看修复建议。")
+
 	def _populate_report(self, report):
 		items = report["items"]
+		self._report_revision = mayaio.layer_revision()
 		self.tbl_report.setRowCount(len(items))
+		counts = [sum(it["level"] == lvl for it in items) for lvl in ("PASS", "WARN", "FAIL")]
+		self.lbl_report_summary.setText("通过 {}   ·   警告 {}   ·   阻断 {}".format(*counts))
 		color_map = {
 			"PASS": QtGui.QColor(45, 106, 79),
 			"WARN": QtGui.QColor(180, 120, 20),
@@ -2906,17 +3749,22 @@ class ZionHairCardWindow(QtWidgets.QDialog):
 			st.setForeground(QtGui.QColor(255, 255, 255))
 			st.setTextAlignment(QtCore.Qt.AlignCenter)
 			self.tbl_report.setItem(r, 0, st)
-			self.tbl_report.setItem(r, 1, QtWidgets.QTableWidgetItem(it["item"]))
-			self.tbl_report.setItem(r, 2, QtWidgets.QTableWidgetItem(it["actual"]))
-			self.tbl_report.setItem(r, 3, QtWidgets.QTableWidgetItem(it["rule"]))
-			self.tbl_report.setItem(r, 4, QtWidgets.QTableWidgetItem(it["suggestion"]))
+			for col, key in enumerate(("item", "actual", "rule", "suggestion"), 1):
+				cell = QtWidgets.QTableWidgetItem(str(it[key]))
+				cell.setToolTip(cell.text())
+				if col == 2:
+					cell.setData(QtCore.Qt.UserRole, cell.text())
+				self.tbl_report.setItem(r, col, cell)
+		self.tbl_report.reflow()
+		self.tbl_report.scrollToTop()
 
 	def _on_validate(self):
+		self._live_sync.flush()
 		meshes = self._all_layer_meshes()
 		mode = self.cmb_export_mode.currentData()
 		report = mayaio.validate_maya_hair_cards(meshes, self.spec_data, export_mode=mode, lod_name="LOD0")
 		self._populate_report(report)
-		self.lbl_status.setText("MetaHuman 规范体检通过。" if report["passed"] else "体检存在阻断项，请按修复建议处理。")
+		self.lbl_status.setText("规范检查通过。" if report["passed"] else "发现阻断项，请查看修复建议。")
 		return report
 
 	def _on_export_fbx(self):
@@ -2939,37 +3787,46 @@ class ZionHairCardWindow(QtWidgets.QDialog):
 					return
 				self.le_fbx_out.setText(out_path)
 
-			lods = self._lod_meshes if (self.cb_include_lods.isChecked() and self._lod_meshes) else None
-			exported = mayaio.export_ue5_fbx(
-				self._all_layer_meshes(),
-				out_path,
-				export_mode=self.cmb_export_mode.currentData(),
-				z_up=self.cb_z_up.isChecked(),
-				lod_meshes=lods,
-			)
+			with self._export_lods() as lods:
+				exported = mayaio.export_ue5_fbx(
+					self._all_layer_meshes(), out_path, export_mode=self.cmb_export_mode.currentData(),
+					z_up=self.cb_z_up.isChecked(), lod_meshes=lods,
+				)
 			msg = "\n".join(f"• {k}: {v}" for k, v in exported.items())
 			self.lbl_status.setText(f"已导出 UE5 FBX ({len(exported)} 份)。")
 			QtWidgets.QMessageBox.information(self, "导出成功", f"已按 MetaHuman 规范导出 UE5 FBX：\n{msg}")
 		except Exception as exc:
 			QtWidgets.QMessageBox.critical(self, "导出失败", str(exc))
 
-	def closeEvent(self, event):
+	def _release_ui(self):
 		global _WINDOW_INSTANCE
-		self._live_sync.stop()
-		self._live_flush_timer.stop()
+		if getattr(self, "_closing", False):
+			return
+		self._closing = True
+		self._close_fill_popup()
+		self._stop_layer_brush()
+		self._live_sync.flush()
+		self._live_sync.scene_opened.disconnect(self._on_scene_opened)
+		self._live_sync.enabled_changed.disconnect(self._show_sync_state)
+		# 笔刷配置是进程共享的，窗口销毁后不能再回调这个实例。
+		contexts = sys.modules.get("ZionHairCardContexts")
+		if contexts and contexts.get_ctx_config().get("on_change_callback") == self._on_brush_stroke_finished:
+			contexts.configure_ctx_session(on_change_callback=None)
 		try:
 			if cmds.pluginInfo("ZionHairCardOverlay", q=True, loaded=True) or cmds.pluginInfo("ZionHairCardOverlay.py", q=True, loaded=True):
 				import ZionHairCardOverlay as _ov_mod
 				_ov_mod.clear_overlay_state(clear_xray=True)
 		except Exception:
 			pass
-		if self._fill_popup is not None and isValid(self._fill_popup):
-			try:
-				self._fill_popup.close()
-			except RuntimeError:
-				pass
 		if _WINDOW_INSTANCE is self:
 			_WINDOW_INSTANCE = None
+
+	def reject(self):
+		self._release_ui()
+		super().reject()
+
+	def closeEvent(self, event):
+		self._release_ui()
 		super().closeEvent(event)
 
 
@@ -2981,6 +3838,8 @@ def dock_to_maya_workspace(window_instance):
 	if cmds.about(batch=True) or window_instance is None:
 		return None
 	if cmds.workspaceControl(WORKSPACE_CONTROL_NAME, exists=True):
+		if getattr(window_instance, "_docked", False):
+			return WORKSPACE_CONTROL_NAME
 		cmds.deleteUI(WORKSPACE_CONTROL_NAME)
 	ctrl = cmds.workspaceControl(
 		WORKSPACE_CONTROL_NAME,
@@ -2999,6 +3858,8 @@ def dock_to_maya_workspace(window_instance):
 		host_lay = QtWidgets.QVBoxLayout(host)
 		host_lay.setContentsMargins(0, 0, 0, 0)
 	window_instance.setWindowFlags(QtCore.Qt.Widget)
+	window_instance._docked = True
+	window_instance.btn_dock_workspace.hide()
 	host_lay.addWidget(window_instance)
 	window_instance.show()
 	return ctrl
@@ -3009,8 +3870,9 @@ def ZionToolMain(dockable=False):
 	global _WINDOW_INSTANCE
 	if _WINDOW_INSTANCE is not None and isValid(_WINDOW_INSTANCE):
 		try:
-			_WINDOW_INSTANCE.close()
-			_WINDOW_INSTANCE.deleteLater()
+			previous = _WINDOW_INSTANCE
+			previous.close()
+			previous.deleteLater()
 		except RuntimeError:
 			pass
 	if cmds.workspaceControl(WORKSPACE_CONTROL_NAME, exists=True):
@@ -3024,6 +3886,34 @@ def ZionToolMain(dockable=False):
 	else:
 		_WINDOW_INSTANCE.show()
 	return _WINDOW_INSTANCE
+
+
+_HOTKEYS = {
+	"Place": "btn_native_place", "Sculpt": "btn_brush_sculpt", "TwistWidth": "btn_brush_twist",
+	"ExitBrush": "btn_brush_exit", "Fill": "btn_fill_cards", "Mirror": "btn_crv_mirror",
+	"Duplicate": "duplicate", "RebuildGuide": "rebuild", "Bind": "bind", "Unpack": "unpack",
+}
+
+
+def register_hair_commands():
+	"""按需注册命令，不绑定按键，也不覆盖已有命令。"""
+	for label in _HOTKEYS:
+		name = "ZionHair" + label
+		if not cmds.runTimeCommand(name, exists=True):
+			cmds.runTimeCommand(name, category="Zion Hair Cards", annotation="Zion Hair " + label,
+				commandLanguage="python",
+				command=f"from Modeling import ZionHairCardTool as hair; hair.invoke_hair_command({label!r})")
+
+
+def invoke_hair_command(label):
+	window = _WINDOW_INSTANCE
+	if window is None or not isValid(window):
+		window = ZionToolMain()
+	action = _HOTKEYS[label]
+	if action.startswith("btn_"):
+		getattr(window, action).click()
+	else:
+		window._run_guide_action(action)
 
 
 main = ZionToolMain

@@ -108,6 +108,7 @@ def get_ctx_config():
 			"collide_offset_cm": 0.15,
 			"freeze_root_count": 1,
 			"freeze_tip_count": 0,
+			"sculpt_mode": "sculpt",
 			"place_num_cvs": 6,
 			"on_change_callback": None,
 		}
@@ -128,7 +129,8 @@ def _get_active_layer_config():
 	lname = cfg.get("layer_name") or ""
 	layers = mayaio.list_scene_layers()
 	target = next((l for l in layers if l["config"].name == lname), None)
-	if target is None and layers:
+	# 新图层还没有场景节点，不得把第一笔追加到已有层。
+	if not lname and layers:
 		target = layers[0]
 		cfg["layer_name"] = target["config"].name
 	if target is not None:
@@ -143,12 +145,19 @@ def _active_view():
 		return None
 
 
+def _view_ray(view, x, y):
+	# M3dView 使用两个输出参数；返回值是视口自身。
+	source, direction = om.MPoint(), om.MVector()
+	view.viewToWorld(int(round(x)), int(round(y)), source, direction)
+	return source, direction
+
+
 def _raycast_scalp(view, screen_x, screen_y, scalp_mesh, offset_cm=0.15):
 	"""从视口屏幕坐标向头皮网格发射射线求交，沿法线外推 offset_cm。"""
 	if view is None or not scalp_mesh or not cmds.objExists(scalp_mesh):
 		return None
 	try:
-		ray_src, ray_dir = view.viewToWorld(int(round(screen_x)), int(round(screen_y)))
+		ray_src, ray_dir = _view_ray(view, screen_x, screen_y)
 		fn_mesh, _ = mayaio._get_mesh_fn(scalp_mesh)
 		hit = fn_mesh.closestIntersection(
 			om.MFloatPoint(ray_src.x, ray_src.y, ray_src.z),
@@ -198,7 +207,7 @@ def _world_delta_from_screen_drag(view, ref_world_pt, x0, y0, x1, y1):
 		plane_p = om.MPoint(float(ref_world_pt[0]), float(ref_world_pt[1]), float(ref_world_pt[2]))
 
 		def _ray_plane(sx, sy):
-			src, d = view.viewToWorld(int(round(sx)), int(round(sy)))
+			src, d = _view_ray(view, sx, sy)
 			denom = float(d * cam_fwd)
 			if abs(denom) < 1e-6:
 				return plane_p
@@ -299,6 +308,8 @@ def commit_placed_stroke_to_layer(raw_world_pts):
 		return None
 
 	layer_info, layer_cfg = _get_active_layer_config()
+	if layer_info and layer_info["preserve_mesh"]:
+		raise RuntimeError("保真层无法直接追加发片，请新建图层。")
 	if layer_cfg is None:
 		layer_cfg = core.CardLayerConfig(name=cfg.get("layer_name") or "Base_Dense")
 
@@ -438,6 +449,157 @@ class _SculptViewportFilter(_QT_OBJ_BASE):
 		return False
 
 
+class _BrushIndex:
+	"""缓存世界 CV；按屏幕网格查找候选，鼠标移动只处理笔刷圆内的导线。"""
+
+	_TILE = 64
+
+	def __init__(self):
+		self.callbacks = []
+		self.clear()
+
+	def clear(self):
+		for callback in self.callbacks:
+			try:
+				om.MMessage.removeCallback(callback)
+			except RuntimeError:
+				pass  # Maya 会随已删除的节点清理部分回调。
+		self.callbacks.clear()
+		self.layer = None
+		self.guides = []
+		self._shapes = {}
+		self._world = {}
+		self._screen = {}
+		self._tiles = {}
+		self._membership = {}
+		self._overrides = {}
+		self._dirty = set()
+		self._camera = None
+		self._invalid = True
+
+	def _invalidate(self, *_):
+		self._invalid = True
+
+	def _attribute_changed(self, msg, plug, other, index):
+		if not msg & (om.MNodeMessage.kAttributeSet | om.MNodeMessage.kConnectionMade |
+					  om.MNodeMessage.kConnectionBroken | om.MNodeMessage.kAttributeRemoved):
+			return
+		if index is None:
+			self._invalidate()
+		else:
+			self._dirty.add(index)
+			self._overrides.pop(index, None)
+
+	def _shape_changed(self, node, plug, index):
+		# Maya 的 xform -ws 写 CV 时有时只将 create 标脏。
+		self._dirty.add(index)
+
+	def _build(self):
+		self.clear()
+		layer, cfg = _get_active_layer_config()
+		if not layer or not cfg or layer["preserve_mesh"]:
+			return
+		group = mayaio._get_layer_curves_group(layer["group"])
+		if not group:
+			return
+		self.layer = layer
+		self.guides = mayaio.ordered_layer_guides(group, layer["mesh"])
+		for event in ("Undo", "Redo", "NameChanged", "PreFileNewOrOpened", "timeChanged",
+					  "displayLayerVisibilityChanged", "displayLayerChange"):
+			self.callbacks.append(om.MEventMessage.addEventCallback(event, self._invalidate))
+		self.callbacks.append(om.MDagMessage.addAllDagChangesCallback(self._invalidate))
+		ancestor = mayaio._get_dag_path(group)
+		while ancestor.length():
+			self.callbacks.append(om.MNodeMessage.addAttributeChangedCallback(
+				ancestor.node(), self._attribute_changed))
+			ancestor.pop()
+		for idx, curve in enumerate(self.guides):
+			dag = mayaio._get_dag_path(curve)
+			self.callbacks.append(om.MNodeMessage.addAttributeChangedCallback(
+				dag.node(), self._attribute_changed, idx))
+			fn = om.MFnDagNode(dag)
+			for k in range(fn.childCount()):
+				shape = fn.child(k)
+				if shape.hasFn(om.MFn.kNurbsCurve) and not om.MFnDagNode(shape).isIntermediateObject:
+					dag.push(shape)
+					self._shapes[idx] = dag
+					self.callbacks.append(om.MNodeMessage.addNodeDirtyPlugCallback(
+						shape, self._shape_changed, idx))
+					self._dirty.add(idx)
+					break
+		self._invalid = False
+
+	def _read_world(self, idx):
+		dag = self._shapes.get(idx)
+		if not dag or not dag.isVisible() or dag.isTemplated():
+			return None
+		transform = om.MFnDependencyNode(dag.transform())
+		if transform.hasAttribute("zionBundleDriver") and transform.findPlug("zionBundleDriver", False).isDestination:
+			return None
+		cvs = om.MFnNurbsCurve(dag).cvPositions(om.MSpace.kWorld)
+		return np.array([(p.x, p.y, p.z) for p in cvs], dtype=np.float64)
+
+	def _project(self, view, idx, points):
+		for key in self._membership.pop(idx, ()):
+			tile = self._tiles[key]
+			del tile[idx]
+			if not tile:
+				del self._tiles[key]
+		if points is None:
+			self._world.pop(idx, None)
+			self._screen.pop(idx, None)
+			return
+		self._world[idx] = points
+		screen = self._screen[idx] = np.full((len(points), 2), np.inf)
+		keys = self._membership[idx] = set()
+		for k, p in enumerate(points):
+			x, y, visible = view.worldToView(om.MPoint(*p))
+			if visible:
+				screen[k] = x, y
+				key = x // self._TILE, y // self._TILE
+				keys.add(key)
+				self._tiles.setdefault(key, {}).setdefault(idx, []).append((x, y))
+
+	def _refresh(self, view):
+		if self._invalid or self.layer["config"].name != get_ctx_config()["layer_name"]:
+			self._build()
+		if not self.layer:
+			return
+		camera = (tuple(view.modelViewMatrix()), tuple(view.projectionMatrix()), view.portWidth(), view.portHeight())
+		dirty, self._dirty = self._dirty, set()
+		if camera != self._camera:
+			self._camera = camera
+			for idx, pts in self._world.items():
+				if idx not in dirty:
+					self._project(view, idx, pts)
+		for idx in dirty:
+			self._project(view, idx, self._read_world(idx))
+
+	def samples(self, view, center, radius):
+		self._refresh(view)
+		if not self.layer or self._invalid:
+			return []
+		sx, sy = center
+		indices = set()
+		for tx in range(int((sx - radius) // self._TILE), int((sx + radius) // self._TILE) + 1):
+			for ty in range(int((sy - radius) // self._TILE), int((sy + radius) // self._TILE) + 1):
+				for idx, points in self._tiles.get((tx, ty), {}).items():
+					if idx not in indices and any((x - sx)**2 + (y - sy)**2 < radius**2 for x, y in points):
+						indices.add(idx)
+		out = []
+		for idx in sorted(indices):
+			curve = self.guides[idx]
+			if idx not in self._overrides:
+				self._overrides[idx] = mayaio.get_curve_card_override(curve)
+			ov = self._overrides[idx]
+			if not ov["frozen"]:
+				out.append((idx, curve, self._world[idx], self._screen[idx], int(ov["lock_root"])))
+		return out
+
+
+_brush_index = _BrushIndex()
+
+
 class ZionHCSculptContext(omui.MPxSelectionContext):
 	def __init__(self):
 		super().__init__()
@@ -452,8 +614,7 @@ class ZionHCSculptContext(omui.MPxSelectionContext):
 		self._drag_ref_world = None
 		self._stroke_layer_name = ""
 		self._stroke_layer_cfg = None
-		self._stroke_curves = []
-		self._stroke_seg_lens = []
+		self._stroke_seg_lens = {}
 		self._undo_open = False
 
 	def _install_qt_filter(self):
@@ -494,6 +655,7 @@ class ZionHCSculptContext(omui.MPxSelectionContext):
 
 	def toolOffCleanup(self):
 		self._remove_qt_filter()
+		_brush_index.clear()
 		self._close_undo_if_open()
 		self.is_dragging = False
 		ov = _overlay_mod()
@@ -509,30 +671,6 @@ class ZionHCSculptContext(omui.MPxSelectionContext):
 				pass
 			self._undo_open = False
 
-	def _sample_active_curves_screen(self, view):
-		layer_info, layer_cfg = _get_active_layer_config()
-		if layer_info is None or layer_cfg is None:
-			return None, None, []
-		cgrp = mayaio._get_layer_curves_group(layer_info["group"])
-		all_crvs = cmds.listRelatives(cgrp, children=True, fullPath=True) or [] if cgrp else []
-		out = []
-		for c_idx, crv in enumerate(all_crvs):
-			try:
-				dag = mayaio._get_dag_path(crv)
-				if dag.node().hasFn(om.MFn.kTransform):
-					dag.extendToShape()
-				fn_c = om.MFnNurbsCurve(dag)
-				cvs = fn_c.cvPositions(om.MSpace.kWorld)
-				w_pts = np.array([[p.x, p.y, p.z] for p in cvs], dtype=np.float64)
-				s_pts = np.empty((len(w_pts), 2), dtype=np.float64)
-				for k, p in enumerate(cvs):
-					vx, vy, _ = view.worldToView(p)
-					s_pts[k] = (float(vx), float(vy))
-				out.append((c_idx, crv, w_pts, s_pts))
-			except Exception:
-				continue
-		return layer_info, layer_cfg, out
-
 	def update_hover_overlay(self, sx, sy, resizing=False):
 		ov = _overlay_mod()
 		view = _active_view()
@@ -542,11 +680,13 @@ class ZionHCSculptContext(omui.MPxSelectionContext):
 		r_px = float(cfg.get("radius_px", 70.0))
 		fr = int(cfg.get("freeze_root_count", 1))
 		ft = int(cfg.get("freeze_tip_count", 0))
-		_, _, sampled = self._sample_active_curves_screen(view)
+		sampled = _brush_index.samples(view, (sx, sy), r_px)
 		hit_pts = []
 		hit_w = []
-		for _, _, w_pts, s_pts in sampled:
-			ws = core.compute_sculpt_brush_weights(s_pts, (sx, sy), r_px, freeze_root_count=fr, freeze_tip_count=ft)
+		selecting = cfg.get("sculpt_mode") == "select"
+		for _, _, w_pts, s_pts, lock_root in sampled:
+			ws = core.compute_sculpt_brush_weights(s_pts, (sx, sy), r_px, freeze_root_count=0 if selecting else max(fr, lock_root),
+												 freeze_tip_count=0 if selecting else ft)
 			for k, w in enumerate(ws):
 				if w > 1e-4:
 					hit_pts.append(w_pts[k])
@@ -568,22 +708,27 @@ class ZionHCSculptContext(omui.MPxSelectionContext):
 		if view is None:
 			return
 		sx, sy = event.position
-		layer_info, layer_cfg, sampled = self._sample_active_curves_screen(view)
-		if layer_info is None or not sampled:
-			return
-
 		cfg = get_ctx_config()
 		r_px = float(cfg.get("radius_px", 70.0))
 		fr = int(cfg.get("freeze_root_count", 1))
 		ft = int(cfg.get("freeze_tip_count", 0))
 
+		sampled = _brush_index.samples(view, (sx, sy), r_px)
+		if not _brush_index.layer:
+			return
+		if cfg.get("sculpt_mode") == "select":
+			self.is_dragging = True
+			self._drag_ref_world = None
+			cmds.undoInfo(openChunk=True)
+			self._undo_open = True
+			self._paint_selection(event, sampled)
+			return
+
 		# 找笔刷中心最近的命中 CV 作为相机平面深度参考
 		best_ref = None
 		best_w = -1.0
-		seg_lens_map = {}
-		for c_idx, crv, w_pts, s_pts in sampled:
-			seg_lens_map[c_idx] = core.compute_curve_segment_lengths(w_pts)
-			ws = core.compute_sculpt_brush_weights(s_pts, (sx, sy), r_px, freeze_root_count=fr, freeze_tip_count=ft)
+		for _, _, w_pts, s_pts, lock_root in sampled:
+			ws = core.compute_sculpt_brush_weights(s_pts, (sx, sy), r_px, freeze_root_count=max(fr, lock_root), freeze_tip_count=ft)
 			max_i = int(np.argmax(ws)) if len(ws) > 0 else -1
 			if max_i >= 0 and float(ws[max_i]) > best_w and float(ws[max_i]) > 1e-4:
 				best_w = float(ws[max_i])
@@ -595,15 +740,27 @@ class ZionHCSculptContext(omui.MPxSelectionContext):
 		self.is_dragging = True
 		self._drag_last_xy = (float(sx), float(sy))
 		self._drag_ref_world = best_ref.copy()
-		self._stroke_layer_name = layer_cfg.name
-		self._stroke_layer_cfg = layer_cfg
-		self._stroke_curves = [(c_idx, crv) for c_idx, crv, _, _ in sampled]
-		self._stroke_seg_lens = seg_lens_map
+		self._stroke_layer_cfg = _brush_index.layer["config"]
+		self._stroke_layer_name = self._stroke_layer_cfg.name
+		self._stroke_seg_lens = {}
 		cmds.undoInfo(openChunk=True)
 		self._undo_open = True
 		self.update_hover_overlay(sx, sy, resizing=False)
 
+	def _paint_selection(self, event, sampled):
+		hits = [item[1] for item in sampled]
+		if hits:
+			if event.mouseButton() == omui.MEvent.kMiddleMouse or event.isModifierControl():
+				cmds.select(hits, deselect=True)
+			else:
+				cmds.select(hits, add=True)
+
 	def doDrag(self, event, *_args):
+		if self.is_dragging and get_ctx_config().get("sculpt_mode") == "select":
+			view = _active_view()
+			if view is not None:
+				self._paint_selection(event, _brush_index.samples(view, event.position, get_ctx_config()["radius_px"]))
+			return
 		if not self.is_dragging or self._drag_ref_world is None:
 			return
 		view = _active_view()
@@ -615,6 +772,9 @@ class ZionHCSculptContext(omui.MPxSelectionContext):
 			return
 
 		delta_w = _world_delta_from_screen_drag(view, self._drag_ref_world, lx, ly, sx, sy)
+		if get_ctx_config().get("sculpt_mode") == "pull":
+			_, direction = _view_ray(view, sx, sy)
+			delta_w = np.asarray(list(direction.normal())) * np.linalg.norm(delta_w) * np.sign(ly - sy)
 		self._drag_last_xy = (sx, sy)
 		self._drag_ref_world = self._drag_ref_world + delta_w
 
@@ -628,12 +788,20 @@ class ZionHCSculptContext(omui.MPxSelectionContext):
 		offset_cm = float(cfg.get("collide_offset_cm", 0.15))
 		scalp = cfg.get("scalp_mesh")
 
-		_, _, sampled = self._sample_active_curves_screen(view)
+		sampled = _brush_index.samples(view, (sx, sy), r_px)
 		dirty_indices = []
 		hit_pts = []
 		hit_w = []
 
-		for c_idx, crv, w_pts, s_pts in sampled:
+		if not _brush_index.layer or _brush_index.layer["config"] is not self._stroke_layer_cfg:
+			self.doRelease(event)
+			return
+		to_ui = om.MDistance.internalToUI(1.0)
+		for c_idx, crv, w_pts, s_pts, lock_root in sampled:
+			pinned = max(fr, lock_root)
+			if c_idx not in self._stroke_seg_lens:
+				self._stroke_seg_lens[c_idx] = core.compute_curve_segment_lengths(w_pts)
+			mode = cfg.get("sculpt_mode", "sculpt")
 			new_pts, ws, touched = core.apply_sculpt_brush_stroke(
 				w_pts,
 				s_pts,
@@ -641,8 +809,10 @@ class ZionHCSculptContext(omui.MPxSelectionContext):
 				r_px,
 				delta_w,
 				strength=strength,
-				freeze_root_count=fr,
+				freeze_root_count=pinned,
 				freeze_tip_count=ft,
+				mode=mode,
+				drag_amount=(sx - lx) * 0.008,
 				lock_length=lock_len,
 				target_seg_lengths=self._stroke_seg_lens.get(c_idx),
 			)
@@ -653,14 +823,17 @@ class ZionHCSculptContext(omui.MPxSelectionContext):
 					new_pts,
 					scalp,
 					offset_cm=offset_cm,
-					pin_root=(fr > 0),
+					pin_root=(pinned > 0),
 				)
-			dag = mayaio._get_dag_path(crv)
-			if dag.node().hasFn(om.MFn.kTransform):
-				dag.extendToShape()
-			fn_c = om.MFnNurbsCurve(dag)
-			fn_c.setCVPositions(om.MPointArray([om.MPoint(float(p[0]), float(p[1]), float(p[2])) for p in new_pts]), om.MSpace.kWorld)
-			fn_c.updateCurve()
+			new_pts[:pinned] = w_pts[:pinned]
+			if ft and (not lock_len or mode in ("cut", "extend", "scale")):
+				new_pts[-ft:] = w_pts[-ft:]
+			# 通过 Maya 命令写入本笔改变的 CV，纳入当前 undo chunk。
+			changed = np.flatnonzero(np.any(np.abs(new_pts - w_pts) > 1e-8, axis=1))
+			if not len(changed):
+				continue
+			for k in changed:
+				cmds.xform(f"{crv}.cv[{k}]", ws=True, t=(new_pts[k] * to_ui).tolist())
 			dirty_indices.append(c_idx)
 			for k, w in enumerate(ws):
 				if w > 1e-4:
@@ -677,6 +850,7 @@ class ZionHCSculptContext(omui.MPxSelectionContext):
 				proxy_mesh=cfg.get("proxy_mesh"),
 				proxy_normal_blend=float(cfg.get("proxy_normal_blend", 0.0)),
 				update_uv0=False,
+				layer_record=_brush_index.layer, guides=_brush_index.guides,
 			)
 
 		ov = _overlay_mod()
@@ -762,6 +936,8 @@ class ZionHCTwistWidthContext(omui.MPxSelectionContext):
 
 		self._targets = []
 		for batch in resolved:
+			if batch["layer"]["preserve_mesh"]:
+				continue
 			cfg_l = batch["layer"]["config"]
 			items = []
 			for c_idx, crv in zip(batch["card_indices"], batch["curves"]):
@@ -854,6 +1030,7 @@ def initializePlugin(plugin_obj):
 
 
 def uninitializePlugin(plugin_obj):
+	_brush_index.clear()
 	fn = om.MFnPlugin(plugin_obj)
 	for cmd_name in (PLACE_CTX_CMD, SCULPT_CTX_CMD, TWIST_CTX_CMD):
 		try:
