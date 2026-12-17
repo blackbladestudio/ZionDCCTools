@@ -22,7 +22,8 @@ BlackBlade Studio 内部 DCC 工具集（建议设为 **Private** 仓库，通�
 
 ```text
 ZionDCCTools/
-├── VERSION                          # Maya 核心包 SemVer 版本号
+├── .github/workflows/release.yml    # 离线测试、打包与正式发布
+├── VERSION                          # 本地打包未指定 -Version 时的默认值
 ├── docs/
 │   └── 框架来源说明.txt              # HH_TOOLS V1.61 原始署名与来源记录
 ├── Maya/
@@ -31,6 +32,8 @@ ZionDCCTools/
 │   ├── Install_ZionTools.py         # 支持拖入 Windows Maya 2022+ (Py3) 视口安装
 │   └── ZionTools/                   # Maya 工具主模块（纯源码/图标/预设/单测）
 ├── scripts/
+│   ├── ci_maya.py                   # 从 Git 标签计算版本、校验包并生成发布说明
+│   ├── requirements-ci.txt           # 离线测试依赖
 │   └── package_maya_release.ps1     # 打包 Release ZIP + .sha256 + release.json
 └── hub/
     └── install_zion_dcc_tools.ps1   # 供 BlackBladeHub 集成的私有 Release 安装模板
@@ -38,12 +41,24 @@ ZionDCCTools/
 
 > 大体积第三方旧库 `LegacyHH`（约 824 MB，压缩后约 405 MB）及 `dist/` 打包产物均已加入 `.gitignore`，不提交到 Git 历史，仅通过 GitHub Release 附件分发。
 
-## 打包 Release
+## 自动发布
+
+向 `main` 推送代码或合并 PR 后，[Maya CI and Release](https://github.com/blackbladestudio/ZionDCCTools/actions/workflows/release.yml) 在 Windows 上执行 Python 语法检查、离线测试和打包校验。其他分支的推送和指向 `main` 的 PR 只检查，不发布。
+
+- 每次推送产生一个版本。按数值取最高的 `vX.Y.Z` 标签并递增 Patch，例如 `v1.4.9 → v1.4.10`。请让工作流创建正式标签，避免提前手动打标签。
+- 要指定更高版本，在 Actions 中选择 **Maya CI and Release → Run workflow → main**，填写 `1.5.0` 这样的三段数字。留空仍自动递增。已发布的提交默认跳过，指定更高版本可以在同一提交上发布新版本。
+- 正式版本以 [Releases](https://github.com/blackbladestudio/ZionDCCTools/releases/latest) 和标签为准。包内 `VERSION`、文件名和 `release.json` 使用同一版号。工作流不回写源码，不需要配置个人 Token。
+- 主分支任务串行运行。旧提交重跑不会把 Latest 降级。失败时先查看 Actions 日志，代码修复后正常推送即可。遇到临时故障可选择 **Re-run all jobs**。如果附件上传中断，应先检查对应版本是否留下了未发布的草稿。
+- 日常发布只包含核心包、配对的 SHA-256 校验文件及清单。首次安装需要旧工具库时，可从 [v1.3.0](https://github.com/blackbladestudio/ZionDCCTools/releases/tag/v1.3.0) 单独获取 LegacyHH 1.0.1。
+
+离线测试覆盖相机、布料、病毒清理、工具箱以及 HairCard 核心算法。真实 Maya 场景、Groom、HairCard 界面与导出往返测试需在安装 Maya 的环境中另行运行。
+
+## 本地打包
 
 仅打包轻量的 Maya 核心包（日常更新推荐，约 1 MB 内）：
 
 ```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\package_maya_release.ps1
+pwsh -NoProfile -File .\scripts\package_maya_release.ps1 -Version 1.4.1
 ```
 
 同时重打包并清理本机 MGTools 授权文件（`.mgreg` / `MG_LicenceConnector.txt`）的 `LegacyHH` 离线包：
@@ -58,18 +73,6 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\package_maya_relea
 - `ZionDCCTools-Maya-<Version>-win64.zip` + `.sha256`
 - `ZionDCCTools-Maya-LegacyHH-<LegacyVersion>-win64.zip` + `.sha256`（传入 `-LegacySource` 时生成）
 - `release.json`
-
-## 首次推送到 GitHub（Private）
-
-1. 在 https://github.com/blackbladestudio/ 新建 **Private** 空仓库 `ZionDCCTools`（不要勾选初始化 README / .gitignore）。
-2. 在本仓库根目录推送 `main` 与首个 tag：
-
-```powershell
-git push -u origin main
-git push origin v1.3.0
-```
-
-3. 在 GitHub 仓库的 **Releases → Draft a new release** 中选择 tag `v1.3.0`，上传 `dist/` 下的 `.zip`、`.sha256` 与 `release.json` 并发布为正式版（非 draft / prerelease）。
 
 ## BlackBladeHub 接入说明
 

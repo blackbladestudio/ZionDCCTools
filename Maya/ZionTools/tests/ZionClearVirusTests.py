@@ -12,7 +12,7 @@ from unittest.mock import patch
 _SCRIPTS_DIR = Path(__file__).resolve().parents[1] / "scripts"
 
 
-def _make_fake_maya(user_app, user_scripts, nodes, refs=None, initial_jobs=None):
+def _make_fake_maya(user_app, user_scripts, nodes, refs=None, initial_jobs=None, qt_version="5.15.2"):
 	refs = dict(refs or {})
 	attrs = {name: dict(data.get("attrs", {})) for name, data in nodes.items()}
 	types_map = {name: data["type"] for name, data in nodes.items()}
@@ -24,7 +24,8 @@ def _make_fake_maya(user_app, user_scripts, nodes, refs=None, initial_jobs=None)
 	dialogs = []
 
 	cmds = types.ModuleType("maya.cmds")
-	cmds.about = lambda **k: "5.15.2" if k.get("qtVersion") else ("2024" if k.get("version") else False)
+	maya_version = "2027" if qt_version.startswith("6.") else "2024"
+	cmds.about = lambda **k: qt_version if k.get("qtVersion") else (maya_version if k.get("version") else False)
 	cmds.internalVar = lambda **k: (str(user_scripts) if k.get("userScriptDir") else str(user_app)) + os.sep
 	cmds.ls = lambda **k: [n for n, t in types_map.items() if t == k.get("type")]
 	cmds.objExists = lambda n: n in types_map
@@ -272,13 +273,13 @@ class ZionClearVirusTests(unittest.TestCase):
 
 	def test_window_opens_with_qt(self):
 		try:
-			from PySide2 import QtWidgets
+			from PySide2 import QtCore, QtWidgets
 		except ImportError:
-			from PySide6 import QtWidgets
+			from PySide6 import QtCore, QtWidgets
 		app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
 		with tempfile.TemporaryDirectory() as tmp:
 			base = Path(tmp)
-			fake_mods, _ = _make_fake_maya(base / "maya", base / "maya/scripts", {})
+			fake_mods, _ = _make_fake_maya(base / "maya", base / "maya/scripts", {}, qt_version=QtCore.qVersion())
 			no_site = [str(_SCRIPTS_DIR)] + [p for p in sys.path if "site-packages" not in p.casefold()]
 			with patch.object(sys, "path", no_site):
 				with patch.dict(sys.modules, fake_mods):

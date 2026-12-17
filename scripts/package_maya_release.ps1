@@ -188,7 +188,6 @@ def build_core_zip(repo_root, version, out_dir):
 	zip_name = f"ZionDCCTools-Maya-{version}-win64.zip"
 	zip_path = out_dir / zip_name
 	root_files = [
-		(repo_root / "VERSION", "VERSION"),
 		(maya_dir / "InstallZionTools.bat", "InstallZionTools.bat"),
 		(maya_dir / "UninstallZionTools.bat", "UninstallZionTools.bat"),
 		(maya_dir / "Install_ZionTools.py", "Install_ZionTools.py"),
@@ -196,6 +195,9 @@ def build_core_zip(repo_root, version, out_dir):
 	]
 	file_count = 0
 	with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
+		# InstallZionTools.bat 读取包内 VERSION。显式 -Version 必须同时覆盖文件名、清单和安装版本。
+		zf.writestr(zipfile.ZipInfo("VERSION", date_time=FIXED_ZIP_TIME), (version + "\r\n").encode("ascii"))
+		file_count += 1
 		for src, arc in root_files:
 			if not src.is_file():
 				raise FileNotFoundError(f"缺少必需发布文件：{src}")

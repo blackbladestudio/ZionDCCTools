@@ -1,0 +1,107 @@
+name: Maya CI and Release
+
+on:
+  push:
+    branches: ['**']
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: '可选，指定更高版本（例如 1.5.0），留空自动递增 Patch'
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+# Serialize the entire main run so version planning sees the preceding release.
+concurrency:
+  group: maya-${{ github.ref == 'refs/heads/main' && 'release' || github.run_id }}
+  queue: max
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    outputs:
+      version: ${{ steps.package.outputs.version }}
+      previous: ${{ steps.package.outputs.previous }}
+      artifact: ${{ steps.upload.outputs.artifact-id }}
+    env:
+      PYTHONUTF8: '1'
+      QT_QPA_PLATFORM: offscreen
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.13'
+          cache: pip
+          cache-dependency-path: scripts/requirements-ci.txt
+      - name: Install test dependencies
+        run: 'python -m pip install --only-binary=:all: -r scripts/requirements-ci.txt'
+      - name: Check Python syntax
+        run: python -m compileall -q Maya scripts
+      - name: Run offline suites in isolated processes
+        working-directory: Maya/ZionTools/tests
+        run: |
+          foreach ($suite in 'ZionCameraExportTests', 'ZionChaosClothUsdExporterTests',
+                   'ZionClearVirusTests', 'ZionToolboxIntegrationTests', 'ZionHairCardTests.TestZionHairCardCore') {
+            Write-Host "Testing $suite"
+            python -m unittest $suite
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          }
+      - name: Package and verify Maya core
+        id: package
+        env:
+          REQUESTED_VERSION: ${{ inputs.version }}
+        run: python scripts/ci_maya.py --version="$env:REQUESTED_VERSION"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        id: upload
+        if: steps.package.outputs.version != ''
+        with:
+          name: maya-${{ steps.package.outputs.version }}-${{ github.run_attempt }}
+          path: |
+            dist/ZionDCCTools-Maya-${{ steps.package.outputs.version }}-win64.zip
+            dist/ZionDCCTools-Maya-${{ steps.package.outputs.version }}-win64.zip.sha256
+            dist/release.json
+            dist/notes.md
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    needs: build
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && needs.build.outputs.version != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.build.outputs.artifact }}
+          merge-multiple: true
+      - name: Publish verified files and tag the tested SHA
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          VERSION: ${{ needs.build.outputs.version }}
+          PREVIOUS: ${{ needs.build.outputs.previous }}
+        run: |
+          set -euo pipefail
+          zip="ZionDCCTools-Maya-${VERSION}-win64.zip"
+          sha256sum --check "$zip.sha256"
+          jq -e --arg sha "$GITHUB_SHA" --arg version "$VERSION" \
+            '.sourceCommit == $sha and .version == $version' release.json
+          # A publish-only retry can outlive its build. Never roll Latest back.
+          latest=$(gh api "repos/$GH_REPO/releases/latest" --jq .tag_name)
+          if [[ "$latest" != "$PREVIOUS" ]]; then
+            echo "::error::Expected $PREVIOUS, found $latest. Re-run all jobs to recalculate."
+            exit 1
+          fi
+          gh release create "v$VERSION" "$zip" "$zip.sha256" release.json \
+            --target "$GITHUB_SHA" --latest --title "ZionDCCTools Maya $VERSION" --notes-file notes.md
