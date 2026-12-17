@@ -9,6 +9,15 @@ BlackBlade Studio 内部 DCC 工具集（建议设为 **Private** 仓库，通�
 - 默认保留独立 CA，按网格配对，USD 包含模拟与渲染几何、材质分区和可用的 UsdSkel 蒙皮。
 - 1.4.0 支持仅模拟 CA + 完整 SKM。导出配套 USD 和 FBX，在包含 CL 20759 的工程中通过 SKM 的 Clothing 面板应用。可在同一材质 Section 内用多个 Maya 面集指定目标。
 
+## 插片毛发工具 (HairCard)
+
+在 Maya 中打开 **ZionTools → 全部工具分类 → 模型 → 插片毛发工具 (HairCard)**。完整工作流与 Maya 实机测试步骤请查看 [插片毛发速查与测试指南](Maya/ZionTools/docs/ZionHairCardGuide.md)。
+
+- **外部精修插件无侵入桥接**：自动探测本机已安装的 GS CurveTools / HairCardCreator（零第三方闭源二进制入库），一键保真接管外部或手工发片网格并自动补齐 UE5 MetaHuman `UV1 (rootUV)`、RGBA 顶点色与 Proxy Dome 锁法线，支持反向送出源曲线精修。
+- **Alpha 自动 UV 识别与交互画布**：纯 NumPy 自动切分发片贴图 Alpha 发束槽位，支持缩放平移、RGB/Alpha 切换、单击赋选中发片、`Shift`/`Ctrl` 划线合并与拆分、保持分布随机化 UV。
+- **单卡实时热更新与纯 Python 视口笔刷**：全套零 C++ 编译依赖（内建 `plugins/ZionHairCardOverlay.py` 与 `plugins/ZionHairCardContexts.py`），支持单卡级覆写与 60fps 局部顶点热更新、视口 CV 实时联动、头皮直绘（Place）、软选择雕刻（Sculpt + `B` 键调径 + 锁弧长 + 防穿头皮）、拖拽调扭转/宽度、链式/体积 Fill 实时弹窗补片与 VP2 X-Ray 曲线置顶。
+- **UE5 MetaHuman 全链路交付**：支持 7 种截面（含 `Tube` / `Braid` / 自定义 2D 截面）、曲率防自交校正、按弧长动态分段、多点 Width/Twist Ramp、Maya `message` 防重命名绑定、可逆图层着色模式、LOD0/1/2 生成、7 项规范体检与双模式 UE5 FBX 导出（`*_Mesh.fbx` + `*_GroomCards.fbx`）。
+
 ## 目录结构
 
 ```text

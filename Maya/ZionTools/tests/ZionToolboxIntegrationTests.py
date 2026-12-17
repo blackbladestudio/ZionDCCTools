@@ -149,13 +149,14 @@ class ZionToolboxIntegrationTests(unittest.TestCase):
 					self.assertTrue(Path(ZionGroomExporter.SPEC_PATH).is_file())
 					self.assertIsInstance(ZionGroomExporter.load_spec(), dict)
 
-					# 2. 全部 27 个工具均以 Zion 前缀命名并展开在主分类目录下
+					# 2. 全部 28 个工具均以 Zion 前缀命名并展开在主分类目录下
 					count = Zion_ToolsMenu.sync_hh(fw_root)
-					self.assertEqual(count, 27)
+					self.assertEqual(count, 28)
 					for key in Zion_ToolsMenu.LABELS:
 						self.assertTrue(key.startswith("Zion") and "_" not in key, key)
 					group_map = {folder: dict(tools) for folder, _, tools in Zion_ToolsMenu.GROUPS}
 					self.assertIn("ZionGroomExporter", group_map["Model"])
+					self.assertIn("ZionHairCardTool", group_map["Model"])
 					self.assertIn("ZionCameraExportTool", group_map["Animation"])
 					self.assertIn("ZionChaosClothUsdExporter", group_map["Rigging"])
 					for key, expected_mod in (
@@ -204,7 +205,7 @@ class ZionToolboxIntegrationTests(unittest.TestCase):
 						conn.commit()
 					finally:
 						conn.close()
-					self.assertEqual(Zion_ToolsMenu.sync_hh(fw_root), 27)
+					self.assertEqual(Zion_ToolsMenu.sync_hh(fw_root), 28)
 					self.assertFalse(stale_help.exists())
 					self.assertFalse(stale_hive.exists())
 					self.assertFalse(stale_hive_icon.exists())

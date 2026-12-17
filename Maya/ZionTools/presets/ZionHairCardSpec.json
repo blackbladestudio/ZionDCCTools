@@ -1,0 +1,324 @@
+{
+	"version": "1.2",
+	"default_export_mode": "both",
+	"uv_convention": {
+		"uv0_name": "map1",
+		"uv1_name": "rootUV",
+		"root_at_top_maya": true
+	},
+	"alpha_uv_detect_defaults": {
+		"alpha_threshold": 0.05,
+		"dilate_px": 2,
+		"min_area_ratio": 0.0015,
+		"padding_px": 1.0,
+		"base_width_cm": 2.2
+	},
+	"bridge_defaults": {
+		"default_ingest_mode": "preserve_mesh",
+		"auto_fix_uv_root_top": false,
+		"preserve_external_lod0": true
+	},
+	"custom_profile_presets": {
+		"W_Cluster": {
+			"label": "W-Cluster 双峰发簇 (5列)",
+			"elements": [
+				[
+					[-0.5, 0.0, 0.0],
+					[-0.25, 0.16, 0.25],
+					[0.0, 0.03, 0.5],
+					[0.25, 0.16, 0.75],
+					[0.5, 0.0, 1.0]
+				]
+			]
+		},
+		"Dual_V_Volume": {
+			"label": "Dual-V 双层立体发片 (2元素)",
+			"elements": [
+				[
+					[-0.5, 0.0, 0.0],
+					[0.0, 0.18, 0.5],
+					[0.5, 0.0, 1.0]
+				],
+				[
+					[-0.38, -0.06, 0.0],
+					[0.0, -0.22, 0.5],
+					[0.38, -0.06, 1.0]
+				]
+			]
+		},
+		"Thick_Dome": {
+			"label": "Thick-Dome 饱满弧面 (5列)",
+			"elements": [
+				[
+					[-0.5, 0.0, 0.0],
+					[-0.28, 0.14, 0.25],
+					[0.0, 0.22, 0.5],
+					[0.28, 0.14, 0.75],
+					[0.5, 0.0, 1.0]
+				]
+			]
+		}
+	},
+	"vertex_color_presets": {
+		"MetaHuman_Standard": {
+			"r": "root_to_tip",
+			"g": "random_card_id",
+			"b": "layer_depth",
+			"a": "mobility"
+		},
+		"GroomCards_Compatible": {
+			"r": "root_to_tip",
+			"g": "random_card_id",
+			"b": "edge_falloff",
+			"a": "mobility"
+		}
+	},
+	"lod_presets": {
+		"LOD0": {
+			"label": "LOD0 近景全发片",
+			"budget_tris_max": 25000,
+			"length_segments": 8,
+			"bend_bias": 0.65,
+			"profile": "v_arc",
+			"width_scale": 1.0,
+			"exclude_roles": []
+		},
+		"LOD1": {
+			"label": "LOD1 中景 / Groom首级发片",
+			"budget_tris_max": 10000,
+			"length_segments": 6,
+			"bend_bias": 0.6,
+			"profile": "v_arc",
+			"width_scale": 1.15,
+			"exclude_roles": [
+				"Flyaway"
+			]
+		},
+		"LOD2": {
+			"label": "LOD2 中远景",
+			"budget_tris_max": 4500,
+			"length_segments": 4,
+			"bend_bias": 0.5,
+			"profile": "flat",
+			"width_scale": 1.25,
+			"exclude_roles": [
+				"Flyaway",
+				"Top"
+			]
+		}
+	},
+	"default_layers": [
+		{
+			"name": "Base_Dense",
+			"role": "Base",
+			"layer_depth": 0.0,
+			"sample_ratio": 1.0,
+			"max_strands": 1200,
+			"min_root_spacing_cm": 0.0,
+			"enable_clumping": false,
+			"clump_count": 64,
+			"length_segments": 8,
+			"bend_bias": 0.65,
+			"profile": "v_arc",
+			"arch_depth": 0.15,
+			"width_cm": 2.2,
+			"width_ramp": [
+				[0.0, 1.0],
+				[0.5, 0.9],
+				[1.0, 0.2]
+			],
+			"width_random": 0.15,
+			"root_embed_cm": 0.15,
+			"scalp_normal_blend": 0.85,
+			"twist_deg": 0.0,
+			"twist_tip_deg": 0.0,
+			"twist_random_deg": 10.0,
+			"tilt_deg": 0.0,
+			"uv_assign_mode": "weighted_random",
+			"uv_slot_indices": [0, 1],
+			"flip_u_prob": 0.5,
+			"root_at_top_maya": true,
+			"uv1_mode": "root_point",
+			"vertex_color_map": {
+				"r": "root_to_tip",
+				"g": "random_card_id",
+				"b": "layer_depth",
+				"a": "mobility"
+			},
+			"seed": 101
+		},
+		{
+			"name": "Mid_Clump",
+			"role": "Mid",
+			"layer_depth": 0.4,
+			"sample_ratio": 1.0,
+			"max_strands": 1200,
+			"min_root_spacing_cm": 0.0,
+			"enable_clumping": false,
+			"clump_count": 96,
+			"length_segments": 8,
+			"bend_bias": 0.65,
+			"profile": "v_arc",
+			"arch_depth": 0.18,
+			"width_cm": 1.4,
+			"width_ramp": [
+				[0.0, 1.0],
+				[0.5, 0.85],
+				[1.0, 0.15]
+			],
+			"width_random": 0.2,
+			"root_embed_cm": 0.1,
+			"scalp_normal_blend": 0.7,
+			"twist_deg": 0.0,
+			"twist_tip_deg": 0.0,
+			"twist_random_deg": 15.0,
+			"tilt_deg": 0.0,
+			"uv_assign_mode": "weighted_random",
+			"uv_slot_indices": [1, 2, 3],
+			"flip_u_prob": 0.5,
+			"root_at_top_maya": true,
+			"uv1_mode": "root_point",
+			"vertex_color_map": {
+				"r": "root_to_tip",
+				"g": "random_card_id",
+				"b": "layer_depth",
+				"a": "mobility"
+			},
+			"seed": 202
+		},
+		{
+			"name": "Top_Breakup",
+			"role": "Top",
+			"layer_depth": 0.75,
+			"sample_ratio": 1.0,
+			"max_strands": 800,
+			"min_root_spacing_cm": 0.0,
+			"enable_clumping": false,
+			"clump_count": 64,
+			"length_segments": 8,
+			"bend_bias": 0.7,
+			"profile": "v_arc",
+			"arch_depth": 0.15,
+			"width_cm": 0.85,
+			"width_ramp": [
+				[0.0, 1.0],
+				[0.5, 0.8],
+				[1.0, 0.1]
+			],
+			"width_random": 0.25,
+			"root_embed_cm": 0.05,
+			"scalp_normal_blend": 0.5,
+			"twist_deg": 0.0,
+			"twist_tip_deg": 0.0,
+			"twist_random_deg": 25.0,
+			"tilt_deg": 0.0,
+			"uv_assign_mode": "weighted_random",
+			"uv_slot_indices": [2, 3, 4],
+			"flip_u_prob": 0.5,
+			"root_at_top_maya": true,
+			"uv1_mode": "root_point",
+			"vertex_color_map": {
+				"r": "root_to_tip",
+				"g": "random_card_id",
+				"b": "layer_depth",
+				"a": "mobility"
+			},
+			"seed": 303
+		},
+		{
+			"name": "Flyaway",
+			"role": "Flyaway",
+			"layer_depth": 1.0,
+			"sample_ratio": 1.0,
+			"max_strands": 500,
+			"min_root_spacing_cm": 0.0,
+			"enable_clumping": false,
+			"clump_count": 32,
+			"length_segments": 6,
+			"bend_bias": 0.75,
+			"profile": "flat",
+			"arch_depth": 0.0,
+			"width_cm": 0.45,
+			"width_ramp": [
+				[0.0, 0.9],
+				[0.5, 0.75],
+				[1.0, 0.08]
+			],
+			"width_random": 0.3,
+			"root_embed_cm": 0.0,
+			"scalp_normal_blend": 0.3,
+			"twist_deg": 0.0,
+			"twist_tip_deg": 0.0,
+			"twist_random_deg": 35.0,
+			"tilt_deg": 0.0,
+			"uv_assign_mode": "weighted_random",
+			"uv_slot_indices": [4, 5],
+			"flip_u_prob": 0.5,
+			"root_at_top_maya": true,
+			"uv1_mode": "root_point",
+			"vertex_color_map": {
+				"r": "root_to_tip",
+				"g": "random_card_id",
+				"b": "layer_depth",
+				"a": "mobility"
+			},
+			"seed": 404
+		}
+	],
+	"default_uv_slots": [
+		{
+			"name": "Dense_A",
+			"u_min": 0.0,
+			"v_min": 0.0,
+			"u_max": 0.166667,
+			"v_max": 1.0,
+			"weight": 1.0,
+			"width_hint": 2.2
+		},
+		{
+			"name": "Dense_B",
+			"u_min": 0.166667,
+			"v_min": 0.0,
+			"u_max": 0.333333,
+			"v_max": 1.0,
+			"weight": 1.0,
+			"width_hint": 1.8
+		},
+		{
+			"name": "Medium_A",
+			"u_min": 0.333333,
+			"v_min": 0.0,
+			"u_max": 0.5,
+			"v_max": 1.0,
+			"weight": 1.0,
+			"width_hint": 1.4
+		},
+		{
+			"name": "Medium_B",
+			"u_min": 0.5,
+			"v_min": 0.0,
+			"u_max": 0.666667,
+			"v_max": 1.0,
+			"weight": 1.0,
+			"width_hint": 1.1
+		},
+		{
+			"name": "Fine_A",
+			"u_min": 0.666667,
+			"v_min": 0.0,
+			"u_max": 0.833333,
+			"v_max": 1.0,
+			"weight": 1.0,
+			"width_hint": 0.75
+		},
+		{
+			"name": "Flyaway_A",
+			"u_min": 0.833333,
+			"v_min": 0.0,
+			"u_max": 1.0,
+			"v_max": 1.0,
+			"weight": 1.0,
+			"width_hint": 0.45
+		}
+	]
+}

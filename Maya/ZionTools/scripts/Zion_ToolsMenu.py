@@ -31,6 +31,7 @@ if str(_ZION_SCRIPTS_ROOT) not in sys.path:
 # 暴露 ZionToolMain() 的原生模块：点击时热重载模块以方便本地迭代调试
 _NATIVE_ENTRY_KEYS = frozenset((
 	"ZionGroomExporter",
+	"ZionHairCardTool",
 	"ZionCameraExportTool",
 	"ZionChaosClothUsdExporter",
 ))
@@ -38,6 +39,7 @@ _NATIVE_ENTRY_KEYS = frozenset((
 _BASE_GROUPS = (
 	("Model", "模型", (
 		("ZionGroomExporter", "Groom规范体检与导出工具"),
+		("ZionHairCardTool", "插片毛发工具 (HairCard)"),
 		("ZionRenameTool", "通用重命名工具"),
 		("ZionReplaceTexturesPath", "替换贴图路径"),
 	)),
