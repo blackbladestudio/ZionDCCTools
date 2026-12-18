@@ -2,6 +2,14 @@
 
 BlackBlade Studio 内部 DCC 工具集（建议设为 **Private** 仓库，通过 **GitHub Releases + BlackBladeHub** 分发更新）。
 
+## 四足迁移ADV
+
+在 Maya 中打开 **ZionTools → 全部工具分类 → 动画 → 四足迁移ADV**。适用于与源动画骨架匹配的 ADV 马匹绑定，按 60 fps 烘焙前后腿、躯干、颈部和尾部的 FK 控制器。
+
+1. **先保存场景**。转换会新建场景。加载默认姿势的马匹绑定（`.ma` 或 `.mb`），再选择源动画目录（`.fbx`、`.ma` 或 `.mb`）。
+2. 用「单选预览」检查动作。默认 Keep 保持绑定根部，Copy 会传递源 root 运动。
+3. 用「多选导出」处理选中项，或用「批量导出」处理目录内全部动画。选择单独的输出目录，导出 Maya ASCII 或 FBX。发现同名文件时会停止，避免覆盖。
+
 ## 角色布料导出
 
 在 Maya 中打开 **ZionTools → 全部工具分类 → 绑定 → 角色分块布料USD导出工具**。查看 [美术速查卡](Maya/ZionTools/docs/ZionClothGuide.md)，也可在导出窗口内直接打开。速查卡随核心包分发。

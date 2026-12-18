@@ -48,6 +48,7 @@ _BASE_GROUPS = (
 		("ZionSwitchIKFK", "ADV IK / FK 无缝切换"),
 		("ZionExportMainSkeleton", "批量导出主体骨骼动画"),
 		("ZionFbxConvertAdvanced", "FBX 动画批量迁移到 ADV"),
+		("ZionHorseADV", "四足迁移ADV"),
 		("ZionRetargetWeapon", "武器骨骼批量重定向"),
 		("ZionLoadWeapon", "加载武器"),
 	)),

@@ -120,6 +120,30 @@ def _make_fake_maya(user_app_dir):
 
 
 class ZionToolboxIntegrationTests(unittest.TestCase):
+	def test_horse_adv_batch_and_bake_guards(self):
+		with tempfile.TemporaryDirectory() as tmp:
+			base = Path(tmp)
+			mods, *_ = _make_fake_maya(base)
+			with patch.dict(sys.modules, mods), patch.object(sys, "path", [str(_SCRIPTS_DIR)] + sys.path):
+				from Animation import ZionHorseADV as horse
+				rig, clip, other = base / "horse.ma", base / "walk.fbx", base / "walk.ma"
+				for path in (rig, clip, other):
+					path.touch()
+				out = base / "out"
+				out.mkdir()
+				self.assertEqual(horse._plan(rig, [clip], out, ".ma"), [(clip, out / "walk.ma")])
+				with self.assertRaises(ValueError):
+					horse._plan(rig, [clip, other], out, ".ma")
+				with self.assertRaises(ValueError):
+					horse._plan(rig, [clip], base, ".fbx")
+				ctrl = horse._horse_controls()
+				self.assertEqual(ctrl["tail_06"], "FKTail5_M")
+				self.assertEqual(ctrl["toe_l"], "FKToes3_L")
+				horse.cmds.keyframe = lambda *a, **k: [0, 1, 2]
+				horse._check_horse_bake(["ctrl.rx"], (0, 2))
+				with self.assertRaises(ValueError):
+					horse._check_horse_bake(["ctrl.rx"], (0, 3))
+
 	def test_bootstrap_catalog_panel_and_menu(self):
 		try:
 			from PySide2 import QtWidgets
@@ -151,17 +175,19 @@ class ZionToolboxIntegrationTests(unittest.TestCase):
 					self.assertTrue(Path(ZionGroomExporter.SPEC_PATH).is_file())
 					self.assertIsInstance(ZionGroomExporter.load_spec(), dict)
 
-					# 2. 全部 28 个工具均以 Zion 前缀命名并展开在主分类目录下
+					# 2. 全部工具均以 Zion 前缀命名并展开在主分类目录下
 					count = Zion_ToolsMenu.sync_hh(fw_root)
-					self.assertEqual(count, 28)
+					self.assertEqual(count, 29)
 					for key in Zion_ToolsMenu.LABELS:
 						self.assertTrue(key.startswith("Zion") and "_" not in key, key)
 					group_map = {folder: dict(tools) for folder, _, tools in Zion_ToolsMenu.GROUPS}
 					self.assertIn("ZionGroomExporter", group_map["Model"])
 					self.assertIn("ZionHairCardTool", group_map["Model"])
 					self.assertIn("ZionCameraExportTool", group_map["Animation"])
+					self.assertEqual(group_map["Animation"]["ZionHorseADV"], "四足迁移ADV")
 					self.assertIn("ZionChaosClothUsdExporter", group_map["Rigging"])
 					for key, expected_mod in (
+						("ZionHorseADV", "Animation.ZionHorseADV"),
 						("ZionRenameTool", "Modeling.ZionRenameTool"),
 						("ZionTransformMaterials", "Render.ZionTransformMaterials"),
 						("ZionDuplicateSectionMaterials", "Render.ZionDuplicateSectionMaterials"),
@@ -207,7 +233,7 @@ class ZionToolboxIntegrationTests(unittest.TestCase):
 						conn.commit()
 					finally:
 						conn.close()
-					self.assertEqual(Zion_ToolsMenu.sync_hh(fw_root), 28)
+					self.assertEqual(Zion_ToolsMenu.sync_hh(fw_root), 29)
 					self.assertFalse(stale_help.exists())
 					self.assertFalse(stale_hive.exists())
 					self.assertFalse(stale_hive_icon.exists())
