@@ -11,8 +11,9 @@ dist/
 *.sha256
 
 # 大体积第三方旧库仅在本地打包时引用，不提交到 Git 仓库
-Maya/LegacyHH/
-Maya/LegacyHH_Offline/
+LegacyHH*/
+*.mgreg
+MG_LicenceConnector.txt
 
 # 编辑器与系统临时文件
 .venv/

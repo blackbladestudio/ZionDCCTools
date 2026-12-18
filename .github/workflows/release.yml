@@ -41,6 +41,11 @@ jobs:
           python-version: '3.13'
           cache: pip
           cache-dependency-path: scripts/requirements-ci.txt
+      - name: Check tracked files and test public release rules
+        run: |
+          python scripts/ci_maya.py --check-only
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python -m unittest discover -s scripts -p 'test_ci_maya.py'
       - name: Install test dependencies
         run: 'python -m pip install --only-binary=:all: -r scripts/requirements-ci.txt'
       - name: Check Python syntax
@@ -95,8 +100,14 @@ jobs:
           set -euo pipefail
           zip="ZionDCCTools-Maya-${VERSION}-win64.zip"
           sha256sum --check "$zip.sha256"
-          jq -e --arg sha "$GITHUB_SHA" --arg version "$VERSION" \
-            '.sourceCommit == $sha and .version == $version' release.json
+          jq -e --arg sha "$GITHUB_SHA" --arg version "$VERSION" --arg zip "$zip" \
+            '.sourceCommit == $sha and .version == $version and .product == "ZionDCCTools" and
+             .dcc == "Maya" and (.assets | length) == 1 and .assets[0].name == $zip and
+             (has("legacyVersion") | not)' release.json
+          if grep -Eiq 'legacy[ _-]*hh|releases/tag/v1\.3\.0' notes.md; then
+            echo "::error::Unexpected private library reference in release notes"
+            exit 1
+          fi
           # A publish-only retry can outlive its build. Never roll Latest back.
           latest=$(gh api "repos/$GH_REPO/releases/latest" --jq .tag_name)
           if [[ "$latest" != "$PREVIOUS" ]]; then
