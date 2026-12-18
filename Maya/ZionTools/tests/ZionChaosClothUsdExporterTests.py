@@ -15,6 +15,11 @@ EXPORTER_SPEC = importlib.util.spec_from_file_location("ZionChaosClothUsdExporte
 EXPORTER = importlib.util.module_from_spec(EXPORTER_SPEC)
 EXPORTER_SPEC.loader.exec_module(EXPORTER)
 
+try:
+	import PySide6.QtCore, PySide6.QtGui, PySide6.QtWidgets, shiboken6  # noqa: F401
+except ImportError:
+	pass
+
 
 class ZionChaosClothNamespaceTests(unittest.TestCase):
 
@@ -194,57 +199,57 @@ class ZionChaosClothNamespaceTests(unittest.TestCase):
 				EXPORTER._binding_input(value, keys)
 
 	def test_binding_panel_and_bundled_guide(self):
-		"""使用 Maya 自带 Qt 检查写入前提示、空值与继承状态，以及随包指南。"""
+		"""使用 Maya 自带 Qt 检查写入前提示、纯蒙皮/取消绑定状态，以及随包指南。"""
 		try:
 			_, widgets, _, _ = EXPORTER._get_qt_modules()
+			scripts_dir = str(Path(__file__).resolve().parents[1] / "scripts")
+			if scripts_dir not in sys.path:
+				sys.path.insert(0, scripts_dir)
+			from Rigging import ZionChaosClothUI as _preload_ui  # noqa: F401
 		except ImportError:
 			self.skipTest("需要 Maya 自带的 PySide")
 		app = widgets.QApplication.instance() or widgets.QApplication([])
 		self._face_scene()
+		self.mc.polyEvaluate = MagicMock(return_value=1)
+		self.mc.file = MagicMock(return_value="")
+		self.mc.listHistory = MagicMock(return_value=[])
 		ui = ModuleType("maya.OpenMayaUI")
 		ui.MQtUtil = SimpleNamespace(mainWindow=lambda: None)
 		sys.modules["maya"].OpenMayaUI = ui
 		sys.modules["maya.api.OpenMaya"].MGlobal = MagicMock()
 		self.mc.undoInfo = MagicMock()
-		self.mc.objExists.side_effect = lambda attr: attr.split(".")[0] in self.targets
+		self.mc.objExists.side_effect = lambda attr: attr.split(".")[0] in self.targets or attr.split(".")[0] in self.members
 		self.mc.setAttr = lambda attr, value, **kwargs: self.targets.update({attr.split(".")[0]: value})
-		self.mc.deleteAttr = lambda attr: self.targets.pop(attr.split(".")[0])
+		self.mc.deleteAttr = lambda attr: self.targets.pop(attr.split(".")[0], None)
 		with patch.dict(sys.modules, {"maya.OpenMayaUI": ui}), \
-				patch.object(EXPORTER, "_extract_maya_combined_mesh", return_value=MagicMock()), \
+				patch.object(EXPORTER, "_extract_maya_combined_mesh", return_value=MagicMock(sewings={}, skin_joints=[])), \
 				patch.object(EXPORTER, "validate_cloth_export_bundle", return_value=[]):
 			dialog = EXPORTER.ZionToolMain()
 			self.addCleanup(dialog.close)
-			buttons = {b.text(): b for b in dialog.findChildren(widgets.QPushButton)}
-			next(c for c in dialog.findChildren(widgets.QCheckBox) if c.text().startswith("仅模拟")).click()
-			sets, targets = dialog.findChildren(widgets.QComboBox)
-			sets.setCurrentText("Right")
-			entry = next(e for e in dialog.findChildren(widgets.QLineEdit) if e.placeholderText().startswith("模拟区块名"))
-			log = dialog.findChild(widgets.QPlainTextEdit)
-			self.assertIn("2 块参与模拟，1 块纯蒙皮", log.toPlainText())
-			state = next(l for l in dialog.findChildren(widgets.QLabel) if "已写入" in l.text())
-			self.assertIn("纯蒙皮", state.text())
-			targets.setCurrentText("Trim")
-			buttons["添加目标"].click()
-			self.assertEqual(entry.text(), "Trim")
+			dialog.card_mode_b.click()
+			dialog.cmb_face_set.setCurrentText("Right")
+			self.assertIn("纯蒙皮", dialog.lbl_binding_state.text())
+			dialog.cmb_sim_target.setCurrentText("Trim")
+			dialog.btn_add_target.click()
+			self.assertEqual(dialog.le_sim_targets.text(), "Trim")
 			self.assertEqual(self.targets["Right"], "")
-			next(b for b in buttons.values() if b.text().startswith("2.")).click()
-			self.assertIn("尚未写入", log.toPlainText())
-			buttons["写入绑定"].click()
+			dialog.btn_export.click()
+			self.assertIn("尚未写入", dialog.lbl_status.text())
+			dialog.btn_save_binding.click()
 			self.assertEqual(self.targets["Right"], "Trim")
-			entry.setText("Missing")
-			buttons["写入绑定"].click()
-			self.assertIn("未写入绑定", log.toPlainText())
+			dialog.le_sim_targets.setText("Missing")
+			dialog.btn_save_binding.click()
+			self.assertIn("未写入绑定", dialog.lbl_status.text())
 			self.assertEqual(self.targets["Right"], "Trim")
-			entry.clear()
-			buttons["写入绑定"].click()
-			self.assertIn("纯蒙皮", state.text())
-			buttons["取消绑定"].click()
+			dialog.btn_static_binding.click()
+			self.assertIn("纯蒙皮", dialog.lbl_binding_state.text())
+			dialog.btn_remove_binding.click()
 			self.assertNotIn("Right", self.targets)
-			self.assertIn("按网格规则", state.text())
-			buttons["美术速查卡"].click()
+			self.assertIn("默认规则", dialog.lbl_binding_state.text())
+			dialog.btn_guide.click()
 			app.processEvents()
 			guide = dialog.findChild(widgets.QTextBrowser).toPlainText()
-			for phrase in ("独立 CA", "仅模拟 CA", "Apply Clothing Data", "共享顶点", "FrontPanel"):
+			for phrase in ("独立 CA", "仅模拟 CA", "Apply Clothing Data", "共享顶点", "Cloth_Up_Sleeve"):
 				self.assertIn(phrase, guide)
 
 	def test_shared_vertex_rejects_different_targets(self):
@@ -261,6 +266,86 @@ class ZionChaosClothNamespaceTests(unittest.TestCase):
 		scan["binding_sets"]["Right"] = scan["binding_sets"]["Left"]
 		with self.assertRaisesRegex(ValueError, r"f\[0\].*Left.*Right"):
 			EXPORTER._collect_skm_blocks(scan)
+
+	def test_suggest_cloth_export_names_matches_project_convention(self):
+		render_entries = [(
+			"SK_M01_Light005_Shang_PriestIntern1_upbody01",
+			"|SK_M01_Light005_Shang_PriestIntern1|LOD0|SK_M01_Light005_Shang_PriestIntern1_upbody_LOD0|SK_M01_Light005_Shang_PriestIntern1_upbody01"
+		)]
+		ca_name, skm_name = EXPORTER.suggest_cloth_export_names(render_entries, r"D:\Test\M01_Light005_Shang_PriestIntern1.ma")
+		self.assertEqual(ca_name, "CA_M01_Light005_Shang_PriestIntern1_Upbody")
+		self.assertEqual(skm_name, "SK_M01_Light005_Shang_PriestIntern1_upbody_LOD0")
+		ca_fallback, skm_fallback = EXPORTER.suggest_cloth_export_names([], r"D:\Art\M01_Hero_Armor.ma")
+		self.assertEqual(ca_fallback, "CA_M01_Hero_Armor")
+		self.assertEqual(skm_fallback, "SK_M01_Hero_Armor")
+
+	def test_build_cloth_check_rows_covers_pass_warn_and_error(self):
+		scan = {
+			"scene_unit": "cm",
+			"sim_entries": [("Cape", "|Sim_Cape")],
+			"render_entries": [("Cape", "|Render_Cape")],
+			"sim_group_by_parent": {},
+		}
+		sim_mesh = EXPORTER.ZionClothMeshData(
+			prim_name="SimMesh",
+			points=[(0, 0, 0), (1, 0, 0), (0, 1, 0)],
+			face_vertex_counts=[3],
+			face_vertex_indices=[0, 1, 2],
+			uvs=[(0, 0), (1, 0), (0, 1)],
+			skin_joints=["root"],
+		)
+		rows_ok = EXPORTER.build_cloth_check_rows(scan, sim_data=sim_mesh, issues=[], skm_mode=False)
+		self.assertTrue(all(r["status"] == "PASS" for r in rows_ok))
+
+		issues = [
+			EXPORTER.ZionClothValidationIssue("WARNING", "SIM_DEGENERATE_FACES", "存在 2 个退化三角形"),
+			EXPORTER.ZionClothValidationIssue("ERROR", "UNIT_NOT_CM", "当前单位不是 cm"),
+		]
+		rows_bad = EXPORTER.build_cloth_check_rows(
+			dict(scan, scene_unit="m"), sim_data=sim_mesh, bindings={"Cloth_Cape": ["Cape"]}, issues=issues, skm_mode=True
+		)
+		statuses = {r["item"]: r["status"] for r in rows_bad}
+		self.assertEqual(statuses["场景单位"], "ERROR")
+		self.assertEqual(statuses["代理拓扑与拆缝"], "WARN")
+
+	def test_ui_window_offscreen_layout_and_mode_switch(self):
+		import os
+		os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+		try:
+			from PySide6 import QtWidgets
+		except ImportError:
+			try:
+				from PySide2 import QtWidgets
+			except ImportError:
+				self.skipTest("Qt binding is not installed in this Python environment")
+		ui_mod = sys.modules.get("ZionChaosClothUI")
+		if ui_mod is None:
+			scripts_dir = str(Path(__file__).resolve().parents[1] / "scripts")
+			if scripts_dir not in sys.path:
+				sys.path.insert(0, scripts_dir)
+			from Rigging import ZionChaosClothUI as ui_mod
+
+		app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+		win = ui_mod.ZionChaosClothWindow(EXPORTER, auto_scan=False)
+		try:
+			self.assertEqual(win.tabs.count(), 3)
+			self.assertFalse(win._skm_mode)
+			self.assertFalse(win.grp_standalone_pairs.isHidden())
+			win._set_mode(True, rescan=False)
+			self.assertTrue(win._skm_mode)
+			self.assertEqual(win.btn_export.text(), "一键导出 USD + SKM FBX")
+			win.chk_export_fbx.setChecked(False)
+			self.assertEqual(win.btn_export.text(), "仅导出 OpenUSD (.usd / .usda)")
+
+			# 验证宽/窄窗口自适应抽屉切换与 CheckReport 填充
+			win.resize(500, 640)
+			win._arrange_workspace()
+			app.processEvents()
+			self.assertFalse(win.btn_drawer.isHidden())
+			win.tbl_report.populate([{"status": "PASS", "item": "场景单位", "actual": "cm", "rule": "cm", "advice": "-"}])
+			self.assertEqual(win.tbl_report.rowCount(), 1)
+		finally:
+			win.close()
 
 
 class ZionChaosClothMaterialAndSkelTests(unittest.TestCase):

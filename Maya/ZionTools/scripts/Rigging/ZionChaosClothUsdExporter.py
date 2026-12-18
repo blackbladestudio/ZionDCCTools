@@ -1860,7 +1860,27 @@ def _export_staged_fbx(scene_path, face_path, fbx_path):
 	for flag, value in (("Triangulate", False), ("IncludeChildren", False), ("InputConnections", False),
 			("SmoothingGroups", True), ("Skins", True), ("Shapes", True)):
 		mel.eval("FBXExport%s -v %s;" % (flag, str(value).lower()))
-	mc.select(mesh_nodes + (mc.ls(type="joint", long=True) or []), replace=True, noExpand=True)
+	# 仅导出蒙皮网格实际关联的骨骼树，避免将 ADV FitSkeleton 等辅助骨架带入 FBX 导致根骨重名。
+	skin_joints = set()
+	for mesh in mesh_nodes:
+		for node in (mc.listHistory(mesh, pdo=True) or []):
+			if mc.nodeType(node) == "skinCluster":
+				for inf in (mc.skinCluster(node, query=True, influence=True) or []):
+					skin_joints.update(mc.ls(inf, long=True) or [])
+	root_joints = set()
+	for jnt in skin_joints:
+		cur = jnt
+		while True:
+			parents = mc.listRelatives(cur, parent=True, fullPath=True) or []
+			if not parents or mc.nodeType(parents[0]) != "joint":
+				break
+			cur = parents[0]
+		root_joints.add(cur)
+	export_joints = set(root_joints)
+	for rj in root_joints:
+		export_joints.update(mc.listRelatives(rj, allDescendents=True, type="joint", fullPath=True) or [])
+	joints_to_export = sorted(export_joints) if export_joints else (mc.ls(type="joint", long=True) or [])
+	mc.select(mesh_nodes + joints_to_export, replace=True, noExpand=True)
 	mel.eval('FBXExport -f "%s" -s;' % fbx_path.replace("\\", "/").replace('"', '\\"'))
 	if not os.path.isfile(fbx_path) or not os.path.getsize(fbx_path):
 		raise RuntimeError(u"FBX 插件未写出有效文件。")
@@ -1914,6 +1934,46 @@ def _publish_pair(usd_tmp, usd_path, fbx_tmp, fbx_path):
 		raise
 
 
+def suggest_cloth_export_names(render_entries, scene_file=""):
+	"""按项目 SK_* 组名或场景文件名推导标准 CA 根名与 SKM FBX 文件名。"""
+	group_name = ""
+	for _, node in render_entries or ():
+		parts = [p.rsplit(":", 1)[-1] for p in node.split("|") if p]
+		for part in reversed(parts[:-1] if len(parts) > 1 else parts):
+			if re.match(r"^(?:SKM|SK)_", part, re.IGNORECASE):
+				group_name = part
+				break
+		if group_name:
+			break
+	if group_name:
+		skm_stem = _sanitize_usd_identifier(group_name)
+		ca_body = re.sub(r"^(?:SKM|SK)_", "", group_name, flags=re.IGNORECASE)
+		ca_body = re.sub(r"_LOD\d+$", "", ca_body, flags=re.IGNORECASE)
+		part_map = {
+			"upbody": "Upbody",
+			"downbody": "Downbody",
+			"arm": "Arm",
+			"head": "Head",
+			"hand": "Hand",
+			"leg": "Leg",
+			"body": "Body",
+		}
+		tokens = [t for t in ca_body.split("_") if t]
+		if tokens and tokens[-1].lower() in part_map:
+			tokens[-1] = part_map[tokens[-1].lower()]
+		ca_root = _sanitize_usd_identifier("CA_" + "_".join(tokens)) if tokens else "CA_Hero_ClothPart"
+		return ca_root, skm_stem
+	if scene_file:
+		base = os.path.splitext(os.path.basename(scene_file))[0]
+		base = re.sub(r"_LOD\d+$", "", base, flags=re.IGNORECASE)
+		if base:
+			stem = _sanitize_usd_identifier(base)
+			ca_stem = stem if stem.upper().startswith("CA_") else ("CA_" + re.sub(r"^(?:SKM|SK)_", "", stem, flags=re.IGNORECASE))
+			sk_stem = stem if re.match(r"^(?:SKM|SK)_", stem, re.IGNORECASE) else ("SK_" + re.sub(r"^CA_", "", stem, flags=re.IGNORECASE))
+			return ca_stem, sk_stem
+	return "CA_Hero_ClothPart", "SK_Hero_ClothPart"
+
+
 @_preserve_selection()
 def export_maya_cloth_to_usd(
 	output_path,
@@ -1923,7 +1983,9 @@ def export_maya_cloth_to_usd(
 	weight_color_sets=None,
 	apply_standard_weight_aliases=True,
 	weight_map_renames=None,
-	skm_mode=False
+	skm_mode=False,
+	export_fbx=True,
+	fbx_output_path=None
 ):
 	"""从当前 Maya 场景一键执行体检、后台临时三角化并写出 UE 5.8 OpenUSD 布料文件。"""
 	scan = scan_maya_cloth_scene(only_selected=only_selected, skm_mode=skm_mode)
@@ -1941,18 +2003,31 @@ def export_maya_cloth_to_usd(
 	if skm_mode:
 		bindings, faces = _collect_skm_blocks(scan)
 		usd_path = os.path.abspath(output_path)
-		fbx_path = os.path.splitext(usd_path)[0] + ".fbx"
 		if os.path.splitext(usd_path)[1].lower() not in (".usd", ".usda", ".usdc"):
 			raise ValueError(u"请指定 .usd、.usda 或 .usdc 输出路径。")
+		if not export_fbx:
+			return export_cloth_bundle_to_usd(
+				usd_path,
+				root_prim_name,
+				sim_data,
+				None,
+				scene_unit=scan["scene_unit"],
+				skm_bindings=bindings,
+				apply_standard_weight_aliases=apply_standard_weight_aliases,
+				weight_map_renames=weight_map_renames
+			)
+		fbx_path = os.path.abspath(fbx_output_path) if fbx_output_path else (os.path.splitext(usd_path)[0] + ".fbx")
 		directory = os.path.dirname(usd_path)
+		fbx_dir = os.path.dirname(fbx_path)
 		os.makedirs(directory, exist_ok=True)
+		os.makedirs(fbx_dir, exist_ok=True)
 		with tempfile.TemporaryDirectory(dir=directory) as staging:
 			usd_tmp = os.path.join(staging, os.path.basename(usd_path))
 			issues = export_cloth_bundle_to_usd(usd_tmp, root_prim_name, sim_data, None,
 				scene_unit=scan["scene_unit"], skm_bindings=bindings,
 				apply_standard_weight_aliases=apply_standard_weight_aliases, weight_map_renames=weight_map_renames)
 			# FBX 材质中的相对贴图路径按文件所在目录计算，临时文件与成品必须同层。
-			fd, fbx_tmp = tempfile.mkstemp(suffix=".fbx", dir=directory)
+			fd, fbx_tmp = tempfile.mkstemp(suffix=".fbx", dir=fbx_dir)
 			os.close(fd)
 			try:
 				_write_skm_fbx(fbx_tmp, staging, scan, faces)
@@ -1992,283 +2067,301 @@ def _get_qt_modules():
 		return QtCore, QtWidgets, wrapInstance, int
 
 
-def ZionToolMain():
-	"""Maya ZionTools 菜单入口：打开角色分块布料拓扑体检与 OpenUSD 导出窗口。"""
+def build_cloth_check_rows(scan, sim_data=None, ren_data=None, bindings=None, issues=None, skm_mode=False):
+	"""将扫描结果与体检问题整理为 5 列表格行，便于 CheckReport 展示与离线单测。"""
+	rows = []
+	scan = scan or {}
+	issues = list(issues or [])
+	issue_map = {getattr(it, "code", ""): it for it in issues if getattr(it, "code", "")}
+	used_codes = set()
+
+	def issue_status(item):
+		sev = str(getattr(item, "severity", "WARNING")).upper()
+		return "ERROR" if sev == "ERROR" else "WARN"
+
+	# 1. 场景线性单位
+	unit = scan.get("scene_unit", "cm")
+	unit_issue = issue_map.get("UNIT_NOT_CM")
+	if unit_issue:
+		used_codes.add("UNIT_NOT_CM")
+		rows.append({
+			"status": issue_status(unit_issue),
+			"item": u"场景单位",
+			"actual": str(unit),
+			"rule": u"cm（厘米）",
+			"advice": u"在 Maya 设置 Windows → Settings/Preferences → Preferences → Working Units 为 centimeter。"
+		})
+	else:
+		rows.append({
+			"status": "PASS",
+			"item": u"场景单位",
+			"actual": str(unit),
+			"rule": u"cm（厘米）",
+			"advice": u"-"
+		})
+
+	# 2. 模拟代理与 UV
+	sim_entries = scan.get("sim_entries") or []
+	sim_names = ", ".join(k for k, _ in sim_entries) if sim_entries else u"无"
+	uv_codes = [c for c in ("EMPTY_SIM_MESH", "SIM_MISSING_UV", "SIM_UV_COUNT_MISMATCH", "SIM_WELDED_ACROSS_UV_SEAM") if c in issue_map]
+	if not sim_entries:
+		rows.append({
+			"status": "ERROR",
+			"item": u"模拟代理",
+			"actual": u"0 个",
+			"rule": u"至少 1 个 Sim_<区块> 且 UV 完整",
+			"advice": u"将代理网格命名为 Sim_<区块名> 并展开 2D UV。"
+		})
+	elif uv_codes:
+		first = issue_map[uv_codes[0]]
+		used_codes.update(uv_codes)
+		rows.append({
+			"status": issue_status(first),
+			"item": u"模拟代理与 UV",
+			"actual": sim_names,
+			"rule": u"Sim_<区块> 具备完整 UV",
+			"advice": getattr(first, "message", u"检查模拟网格 UV 展开。")
+		})
+	else:
+		rows.append({
+			"status": "PASS",
+			"item": u"模拟代理与 UV",
+			"actual": u"%d 块 (%s)" % (len(sim_entries), sim_names),
+			"rule": u"Sim_<区块> 具备完整 UV",
+			"advice": u"-"
+		})
+
+	# 3. 模拟拓扑与自动拆缝
+	topo_codes = [c for c in ("SIM_NON_MANIFOLD_EDGE", "SIM_DEGENERATE_FACES", "SIM_OPEN_SEAM_WITHOUT_SEWING", "SIM_NOT_TRIANGULATED") if c in issue_map]
+	sew_count = sum(len(v) for v in getattr(sim_data, "sewings", {}).values()) if sim_data else 0
+	if topo_codes:
+		worst = next((issue_map[c] for c in topo_codes if issue_status(issue_map[c]) == "ERROR"), issue_map[topo_codes[0]])
+		used_codes.update(topo_codes)
+		rows.append({
+			"status": issue_status(worst),
+			"item": u"代理拓扑与拆缝",
+			"actual": u"%s（缝合 %d 对）" % (worst.code, sew_count),
+			"rule": u"流形网格，闭合筒保持顶点焊接",
+			"advice": getattr(worst, "message", u"在 Maya 执行 Mesh → Cleanup 清理。")
+		})
+	else:
+		rows.append({
+			"status": "PASS" if sim_data else "WARN",
+			"item": u"代理拓扑与拆缝",
+			"actual": u"自动缝合 %d 对" % sew_count if sim_data else u"待提取",
+			"rule": u"流形网格，闭合筒保持顶点焊接",
+			"advice": u"-" if sim_data else u"补齐渲染与模拟网格后重新扫描。"
+		})
+
+	# 4. 渲染分区与配对
+	ren_entries = scan.get("render_entries") or []
+	pair_codes = [c for c in ("EMPTY_RENDER_MESH", "RENDER_MISSING_SIM_TARGET", "UNMATCHED_RENDER_BLOCKS", "UNUSED_SIM_BLOCKS", "SKM_EMPTY_BINDINGS") if c in issue_map]
+	if skm_mode:
+		dyn_cnt = sum(1 for t in (bindings or {}).values() if t)
+		static_cnt = max(0, len(bindings or {}) - dyn_cnt)
+		actual_pair = u"动态 %d / 纯蒙皮 %d" % (dyn_cnt, static_cnt)
+		rule_pair = u"模式 B：面集目标有效且无共享点冲突"
+	else:
+		actual_pair = u"渲染 %d 块 ↔ 模拟 %d 块" % (len(ren_entries), len(sim_entries))
+		rule_pair = u"模式 A：Render_<区块> 同名或父子匹配 Sim_<区块>"
+	if not ren_entries:
+		rows.append({
+			"status": "ERROR",
+			"item": u"渲染分区与配对",
+			"actual": u"0 个渲染网格",
+			"rule": rule_pair,
+			"advice": u"模式 A 需命名 Render_<区块>；模式 B 需在渲染高模建面集或检查选中范围。"
+		})
+	elif pair_codes:
+		worst = next((issue_map[c] for c in pair_codes if issue_status(issue_map[c]) == "ERROR"), issue_map[pair_codes[0]])
+		used_codes.update(pair_codes)
+		rows.append({
+			"status": issue_status(worst),
+			"item": u"渲染分区与配对",
+			"actual": actual_pair,
+			"rule": rule_pair,
+			"advice": getattr(worst, "message", u"核对渲染与模拟区块配对。")
+		})
+	else:
+		rows.append({
+			"status": "PASS",
+			"item": u"渲染分区与配对",
+			"actual": actual_pair,
+			"rule": rule_pair,
+			"advice": u"-"
+		})
+
+	# 5. 蒙皮骨骼
+	if sim_data is not None:
+		sim_j = len(getattr(sim_data, "skin_joints", []) or [])
+		ren_j = len(getattr(ren_data, "skin_joints", []) or []) if ren_data else 0
+		skin_text = u"Sim %d 根" % sim_j if skm_mode else u"Sim %d / Render %d 根" % (sim_j, ren_j)
+		rows.append({
+			"status": "PASS" if sim_j > 0 else "WARN",
+			"item": u"蒙皮骨骼",
+			"actual": skin_text,
+			"rule": u"模拟网格建议单 skinCluster 绑定",
+			"advice": u"-" if sim_j > 0 else u"若需直读 UsdSkel 蒙皮，请为模拟网格绑定蒙皮；否则在 UE Dataflow 传递。"
+		})
+
+	# 6. 其余未归类的告警/错误逐条附在后面
+	for item in issues:
+		code = getattr(item, "code", "")
+		if code in used_codes:
+			continue
+		rows.append({
+			"status": issue_status(item),
+			"item": code or u"其他检查",
+			"actual": getattr(item, "message", ""),
+			"rule": u"UE 5.8 Interchange 规范",
+			"advice": u"按提示修复后重新扫描体检。"
+		})
+	return rows
+
+
+def create_quick_render_face_set(set_name, target_text="", available_targets=None):
+	"""从当前视口选中的渲染面创建面集，并按需写入模拟区块绑定（支持撤销）。"""
 	import maya.cmds as mc
-	import maya.OpenMayaUI as omui
+	clean_name = _sanitize_usd_identifier(set_name)
+	if not set_name or not set_name.strip():
+		raise ValueError(u"请填写面集名称（如 Cloth_Up_Sleeve）。")
+	if clean_name.lower().startswith("zioncloth_"):
+		raise ValueError(u"面集名不能以 ZionCloth_ 开头（导出时自动保留）。")
+	if mc.objExists(clean_name):
+		raise ValueError(u"场景中已存在同名节点或面集：%s" % clean_name)
+	sel = mc.ls(selection=True, flatten=True, long=True) or []
+	faces = [m for m in sel if ".f[" in m]
+	if not faces:
+		raise ValueError(u"请先在视口选中至少一个渲染网格的面（Face 模式）。")
+	value = None
+	if target_text is not None and (target_text.strip() or available_targets is not None):
+		if target_text.strip():
+			value = _binding_input(target_text, list(available_targets or []))
+	mc.undoInfo(openChunk=True, chunkName="ZionClothQuickFaceSet")
+	try:
+		created = mc.sets(faces, name=clean_name)
+		if value is not None:
+			mc.addAttr(created, longName="zionSimTargets", dataType="string")
+			mc.setAttr(created + ".zionSimTargets", value, type="string")
+		return created, len(faces)
+	finally:
+		mc.undoInfo(closeChunk=True)
 
-	QtCore, QtWidgets, wrapInstance, ptr_cast = _get_qt_modules()
-	main_win_ptr = omui.MQtUtil.mainWindow()
-	parent_win = wrapInstance(ptr_cast(main_win_ptr), QtWidgets.QWidget) if main_win_ptr else None
 
-	for child in (parent_win.children() if parent_win else []):
-		if child.objectName() == "ZionChaosClothUsdExporterWin":
-			child.close()
-			child.deleteLater()
+def create_preset_selection_set(set_name):
+	"""从当前视口选中的顶点或面创建 Pin_ / Sel_ / Chaos_ 预置选区（支持撤销）。"""
+	import maya.cmds as mc
+	name = (set_name or "").strip()
+	if not re.match(r"^(Pin_|Sel_|Chaos_)", name, re.IGNORECASE):
+		raise ValueError(u"预置选区名称必须以 Pin_、Sel_ 或 Chaos_ 开头（如 Pin_Waist）。")
+	clean_name = _sanitize_usd_identifier(name)
+	if mc.objExists(clean_name):
+		raise ValueError(u"场景中已存在同名选区：%s" % clean_name)
+	sel = mc.ls(selection=True, flatten=True, long=True) or []
+	comps = [m for m in sel if ".vtx[" in m or ".f[" in m]
+	if not comps:
+		raise ValueError(u"请先在视口选中模拟或渲染网格上的顶点或面。")
+	mc.undoInfo(openChunk=True, chunkName="ZionClothPresetSet")
+	try:
+		created = mc.sets(comps, name=clean_name)
+		return created, len(comps)
+	finally:
+		mc.undoInfo(closeChunk=True)
 
-	dlg = QtWidgets.QDialog(parent_win)
-	dlg.setObjectName("ZionChaosClothUsdExporterWin")
-	dlg.setWindowTitle(u"Zion 角色分块布料 OpenUSD 导出工具 (UE 5.8 Interchange)")
-	dlg.resize(750, 580)
 
-	layout = QtWidgets.QVBoxLayout(dlg)
-
-	form_row = QtWidgets.QHBoxLayout()
-	form_row.addWidget(QtWidgets.QLabel(u"布料资产根名:"))
-	root_edit = QtWidgets.QLineEdit("CA_Hero_ClothPart")
-	form_row.addWidget(root_edit)
-	only_sel_chk = QtWidgets.QCheckBox(u"仅扫描当前选中网格")
-	form_row.addWidget(only_sel_chk)
-	guide_btn = QtWidgets.QPushButton(u"美术速查卡")
-	form_row.addWidget(guide_btn)
-	alias_chk = QtWidgets.QCheckBox(u"自动映射标准权重名 (SimMask→MaxDistance)")
-	alias_chk.setChecked(True)
-	layout.addLayout(form_row)
-	layout.addWidget(alias_chk)
-
-	skm_chk = QtWidgets.QCheckBox(u"仅模拟 CA + 同名 SKM FBX（渲染面集绑定）")
-	skm_chk.setToolTip(u"不勾选时导出独立 CA。勾选后渲染网格保留在 SKM，面集分区不占用 UV、顶点色或材质槽。")
-	layout.addWidget(skm_chk)
-
-	binding_panel = QtWidgets.QWidget()
-	binding_layout = QtWidgets.QVBoxLayout(binding_panel)
-	binding_layout.setContentsMargins(0, 0, 0, 0)
-	binding_row = QtWidgets.QHBoxLayout()
-	binding_layout.addLayout(binding_row)
-	binding_row.addWidget(QtWidgets.QLabel(u"面集"))
-	set_box = QtWidgets.QComboBox()
-	binding_row.addWidget(set_box)
-	target_edit = QtWidgets.QLineEdit()
-	target_edit.setPlaceholderText(u"模拟区块名，如 L,R，留空为纯蒙皮")
-	binding_row.addWidget(target_edit, 1)
-	save_binding = QtWidgets.QPushButton(u"写入绑定")
-	remove_binding = QtWidgets.QPushButton(u"取消绑定")
-	binding_row.addWidget(save_binding)
-	binding_row.addWidget(remove_binding)
-	remove_binding.setToolTip(u"移除面集上的显式设置，恢复网格规则。要保留纯蒙皮，请清空输入框后写入绑定。")
-	target_row = QtWidgets.QHBoxLayout()
-	binding_layout.addLayout(target_row)
-	target_box = QtWidgets.QComboBox()
-	target_row.addWidget(target_box)
-	add_target = QtWidgets.QPushButton(u"添加目标")
-	target_row.addWidget(add_target)
-	binding_state = QtWidgets.QLabel()
-	binding_state.setWordWrap(True)
-	target_row.addWidget(binding_state, 1)
-	available_targets = []
-	layout.addWidget(binding_panel)
-	binding_panel.hide()
-
-	path_row = QtWidgets.QHBoxLayout()
-	path_row.addWidget(QtWidgets.QLabel(u"输出 USD 路径:"))
-	path_edit = QtWidgets.QLineEdit("")
-	browse_btn = QtWidgets.QPushButton(u"浏览...")
-	path_row.addWidget(path_edit)
-	path_row.addWidget(browse_btn)
-	layout.addLayout(path_row)
-
-	log_box = QtWidgets.QPlainTextEdit()
-	log_box.setReadOnly(True)
-	layout.addWidget(log_box)
-
-	btn_row = QtWidgets.QHBoxLayout()
-	scan_btn = QtWidgets.QPushButton(u"1. 扫描场景与拓扑体检")
-	export_btn = QtWidgets.QPushButton(u"2. 一键导出 OpenUSD (.usd / .usda)")
-	btn_row.addWidget(scan_btn)
-	btn_row.addWidget(export_btn)
-	layout.addLayout(btn_row)
-
-	def show_guide():
-		"""从当前 Maya 模块读取随包分发的速查卡，离线环境也能查看。"""
-		module_dir = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-		try:
-			with open(os.path.join(module_dir, "docs", "ZionClothGuide.md"), encoding="utf-8") as stream:
-				content = stream.read()
-		except OSError as exc:
-			log_box.setPlainText(u"无法打开美术速查卡，请检查 ZionTools 安装目录。\n%s" % exc)
-			return
-		guide = QtWidgets.QDialog(dlg)
-		guide.setWindowTitle(u"角色布料制作速查卡")
-		guide.setAttribute(QtCore.Qt.WA_DeleteOnClose)
-		guide.resize(800, 750)
-		guide_layout = QtWidgets.QVBoxLayout(guide)
-		browser = QtWidgets.QTextBrowser()
-		guide_layout.addWidget(browser)
-		if hasattr(browser, "setMarkdown"):
-			browser.setMarkdown(content)
-		else:
-			browser.setPlainText(content)
-		guide.show()
-
-	def show_binding(name):
-		is_bound = bool(name) and mc.objExists(name + ".zionSimTargets")
-		targets = _sim_targets(name) if is_bound else []
-		target_edit.setText(", ".join(targets))
-		if not name:
-			binding_state.setText(u"请在渲染网格上创建面集后重新扫描。")
-		elif is_bound:
-			binding_state.setText(u"已写入 · " + (", ".join(targets) or u"纯蒙皮"))
-		else:
-			binding_state.setText(u"未单独指定 · 按网格规则处理")
-		target_edit.setEnabled(bool(name))
-		add_target.setEnabled(bool(name and available_targets))
-		save_binding.setEnabled(bool(name))
-		remove_binding.setEnabled(is_bound)
-
-	def append_target():
-		"""允许逐个加入多个模拟区块，确认写入之前保持场景不变。"""
-		target_edit.setText(", ".join(_parse_sim_targets(target_edit.text() + "," + target_box.currentText())))
-		target_edit.setModified(True)
-
-	def update_binding(remove=False):
-		"""面集属性写入是独立的可撤销操作，取消绑定后该区域重新继承网格配置。"""
-		name = set_box.currentText()
-		if not remove:
-			try:
-				value = _binding_input(target_edit.text(), available_targets)
-			except ValueError as exc:
-				log_box.setPlainText(u"[未写入绑定]\n%s" % exc)
-				return
-		mc.undoInfo(openChunk=True, chunkName="ZionClothFaceBinding")
-		try:
-			if remove:
-				mc.deleteAttr(name + ".zionSimTargets")
+def ensure_weight_color_set(nodes, color_set="MaxDistance", default_value=1.0):
+	"""为指定网格补齐顶点颜色权重层并开启视口顶点色显示（支持撤销）。"""
+	import maya.cmds as mc
+	import maya.api.OpenMaya as om2
+	val = _clamp01(default_value)
+	updated = []
+	mc.undoInfo(openChunk=True, chunkName="ZionClothEnsureColorSet")
+	try:
+		for node in nodes or ():
+			if not mc.objExists(node):
+				continue
+			existing = mc.polyColorSet(node, query=True, allColorSets=True) or []
+			if color_set not in existing:
+				mc.polyColorSet(node, create=True, colorSet=color_set, clamped=True, rpt="RGBA")
+				mc.polyColorSet(node, currentColorSet=True, colorSet=color_set)
+				sel = om2.MSelectionList()
+				sel.add(node)
+				dag = sel.getDagPath(0)
+				dag.extendToShape()
+				fn = om2.MFnMesh(dag)
+				num_v = fn.numVertices
+				colors = om2.MColorArray([om2.MColor((val, val, val, 1.0))] * num_v)
+				vids = om2.MIntArray(list(range(num_v)))
+				fn.setVertexColors(colors, vids)
+				updated.append(node.rsplit("|", 1)[-1])
 			else:
-				if not mc.attributeQuery("zionSimTargets", node=name, exists=True):
-					mc.addAttr(name, longName="zionSimTargets", dataType="string")
-				mc.setAttr(name + ".zionSimTargets", value, type="string")
-		except Exception as exc:
-			log_box.setPlainText(u"[修改面集失败]\n%s" % exc)
-			return
-		finally:
-			mc.undoInfo(closeChunk=True)
-		on_scan()
+				mc.polyColorSet(node, currentColorSet=True, colorSet=color_set)
+			for shp in mc.listRelatives(node, shapes=True, noIntermediate=True, fullPath=True) or []:
+				if mc.nodeType(shp) == "mesh":
+					mc.setAttr(shp + ".displayColors", 1)
+		return updated
+	finally:
+		mc.undoInfo(closeChunk=True)
 
-	def on_browse():
-		file_path, _ = QtWidgets.QFileDialog.getSaveFileName(
-			dlg,
-			u"保存 Chaos Cloth OpenUSD",
-			path_edit.text() or "CA_Hero_ClothPart.usda",
-			"OpenUSD Files (*.usd *.usda *.usdc)"
-		)
-		if file_path:
-			path_edit.setText(file_path)
 
-	@_preserve_selection()
-	def on_scan():
-		try:
-			report_scan()
-		except Exception as exc:
-			log_box.setPlainText(u"[体检失败]\n%s" % exc)
+def fill_selected_vertices_weight(value, color_set="MaxDistance"):
+	"""对当前视口选中的顶点写入指定权重值（0=固定，1=自由），并开启显示。"""
+	import maya.cmds as mc
+	import maya.api.OpenMaya as om2
+	val = _clamp01(value)
+	sel = mc.ls(selection=True, long=True) or []
+	verts = mc.polyListComponentConversion(sel, toVertex=True) if sel else []
+	verts = mc.ls(verts, flatten=True, long=True) or []
+	if not verts:
+		raise ValueError(u"请先在视口选中要赋权的网格或顶点。")
+	by_mesh = {}
+	for v in verts:
+		if ".vtx[" not in v:
+			continue
+		mesh_path, idx_part = v.split(".vtx[", 1)
+		by_mesh.setdefault(mesh_path, []).append(int(idx_part.rstrip("]")))
+	if not by_mesh:
+		raise ValueError(u"当前选择不包含有效的网格顶点。")
+	ensure_weight_color_set(list(by_mesh.keys()), color_set=color_set, default_value=1.0)
+	mc.undoInfo(openChunk=True, chunkName="ZionClothFillVertexWeight")
+	try:
+		total = 0
+		for mesh_path, indices in by_mesh.items():
+			msel = om2.MSelectionList()
+			msel.add(mesh_path)
+			dag = msel.getDagPath(0)
+			dag.extendToShape()
+			fn = om2.MFnMesh(dag)
+			colors = om2.MColorArray([om2.MColor((val, val, val, 1.0))] * len(indices))
+			vids = om2.MIntArray(indices)
+			fn.setVertexColors(colors, vids)
+			total += len(indices)
+		return total
+	finally:
+		mc.undoInfo(closeChunk=True)
 
-	def report_scan():
-		skm_mode = skm_chk.isChecked()
-		binding_panel.setVisible(skm_mode)
-		export_btn.setText(u"2. 一键导出 USD + FBX" if skm_mode else u"2. 一键导出 OpenUSD (.usd / .usda)")
-		scan = scan_maya_cloth_scene(only_selected=only_sel_chk.isChecked(), skm_mode=skm_mode)
-		if skm_mode:
-			available_targets[:] = [key for key, _ in scan["sim_entries"]]
-			target_box.clear()
-			target_box.addItems(available_targets)
-			previous = set_box.currentText()
-			set_box.clear()
-			set_box.addItems(scan["render_face_sets"])
-			if set_box.findText(previous) >= 0:
-				set_box.setCurrentText(previous)
-			show_binding(set_box.currentText())
-		report = [
-			u"=== 扫描结果 (线性单位: %s | 导出源精度: LOD0) ===" % scan["scene_unit"],
-			u"仅模拟 CA · USD 和 FBX 须成对导入，在 SKM 的 Clothing 面板绑定。" if skm_mode else u"独立 CA · 渲染网格和模拟网格都写入 USD，按网格配对。",
-			u"渲染区块 (%d): %s" % (len(scan["render_entries"]), ", ".join(k for k, _ in scan["render_entries"]) or u"无"),
-			u"模拟区块 (%d): %s" % (len(scan["sim_entries"]), ", ".join(k for k, _ in scan["sim_entries"]) or u"无"),
-			u"预置选区 Sets: %s" % (", ".join(scan["selection_sets"]) or u"无 (支持 Pin_* / Sel_* / Chaos_*)"),
-			u"顶点颜色权重层: %s" % (", ".join(scan["weight_color_sets"]) or u"无")
-		]
-		if scan.get("skipped_non_lod0"):
-			report.append(u"已自动跳过非 LOD0 网格 (%d): %s" % (len(scan["skipped_non_lod0"]), ", ".join(scan["skipped_non_lod0"])))
-		if scan["render_entries"] and scan["sim_entries"]:
-			sim_data = _extract_maya_combined_mesh(scan["sim_entries"], "SimMesh", True, scan["selection_sets"], scan["weight_color_sets"], check_sim_skin=skm_mode)
-			bindings = None
-			ren_data = None
-			if skm_mode:
-				bindings, faces = _collect_skm_blocks(scan)
-				dynamic_count = sum(bool(t) for t in bindings.values())
-				report.append(u"渲染分区共 %d 块，%d 块参与模拟，%d 块纯蒙皮。" % (
-					len(bindings), dynamic_count, len(bindings) - dynamic_count))
-				for name, targets in sorted(bindings.items()):
-					report.append(u"%s (%d 面) → %s" % (name, len(faces[name]), ", ".join(targets) or u"纯蒙皮"))
-			else:
-				ren_data = _extract_maya_combined_mesh(scan["render_entries"], "RenderMesh", False, scan["selection_sets"], scan["weight_color_sets"], scan["sim_group_by_parent"])
-			sewing_pair_count = sum(len(v) for v in sim_data.sewings.values())
-			report.append(u"自动拆缝缝合对 (SewingAPI): %d" % sewing_pair_count)
-			if ren_data:
-				mat_names = [m.material_name for m in ren_data.material_subsets]
-				report.append(u"RenderMesh 材质分区 (%d): %s" % (len(mat_names), ", ".join(mat_names) or u"无"))
-				report.append(u"UsdSkel 蒙皮骨骼: Sim=%d 根, Render=%d 根" % (len(sim_data.skin_joints), len(ren_data.skin_joints)))
-			else:
-				report.append(u"UsdSkel 蒙皮骨骼: Sim=%d 根" % len(sim_data.skin_joints))
-			if alias_chk.isChecked() and "SimMask" in scan["weight_color_sets"] and "MaxDistance" not in scan["weight_color_sets"]:
-				report.append(u"权重层别名映射: SimMask -> MaxDistance")
-			issues = validate_cloth_export_bundle(sim_data, ren_data, scene_unit=scan["scene_unit"], skm_bindings=bindings)
-			if not issues:
-				report.append(u"\n[PASS] 拓扑与区块配对体检全部通过，可直接导出！")
-			else:
-				report.append(u"\n=== 体检告警明细 ===")
-				for item in issues:
-					report.append(str(item))
-		else:
-			report.append(u"缺少模拟网格或渲染网格，请检查 Sim_、Render_ 命名和面集配置。")
-		log_box.setPlainText("\n".join(report))
 
-	def on_export():
-		if skm_chk.isChecked() and target_edit.isModified():
-			log_box.setPlainText(u"面集 %s 的修改尚未写入。请先点「写入绑定」，或重新扫描以放弃输入。" % set_box.currentText())
-			return
-		out_file = path_edit.text().strip()
-		if not out_file:
-			on_browse()
-			out_file = path_edit.text().strip()
-		if not out_file:
-			return
-		skm_mode = skm_chk.isChecked()
-		if skm_mode:
-			fbx_file = os.path.splitext(out_file)[0] + ".fbx"
-			if os.path.exists(fbx_file) and QtWidgets.QMessageBox.question(
-				dlg, u"覆盖 SKM", u"导出将同时覆盖已有文件 %s，是否继续？" % fbx_file
-			) != QtWidgets.QMessageBox.Yes:
-				return
-		try:
-			issues = export_maya_cloth_to_usd(
-				output_path=out_file,
-				root_prim_name=root_edit.text().strip() or "CA_Hero_ClothPart",
-				only_selected=only_sel_chk.isChecked(),
-				apply_standard_weight_aliases=alias_chk.isChecked(),
-				skm_mode=skm_mode
-			)
-			msg = [u"[导出成功] %s" % out_file]
-			if skm_mode:
-				msg.append(u"[导出成功] %s" % fbx_file)
-			for w in issues:
-				msg.append(str(w))
-			log_box.setPlainText("\n".join(msg))
-		except Exception as exc:
-			log_box.setPlainText(u"[导出失败]\n%s" % str(exc))
+def ZionToolMain(dockable=False):
+	"""Maya ZionTools 菜单入口：打开角色分块布料面板（支持普通浮窗与停靠侧栏）。"""
+	try:
+		from Rigging import ZionChaosClothUI
+	except Exception:
+		ZionChaosClothUI = sys.modules.get("ZionChaosClothUI")
+		if ZionChaosClothUI is None:
+			import importlib.util
+			ui_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "ZionChaosClothUI.py")
+			spec = importlib.util.spec_from_file_location("ZionChaosClothUI", ui_path)
+			ZionChaosClothUI = importlib.util.module_from_spec(spec)
+			sys.modules["ZionChaosClothUI"] = ZionChaosClothUI
+			spec.loader.exec_module(ZionChaosClothUI)
+	exporter_mod = sys.modules.get(__name__)
+	if exporter_mod is None:
+		from types import SimpleNamespace
+		exporter_mod = SimpleNamespace(**globals())
+	return ZionChaosClothUI.show_window(exporter_mod, dockable=dockable)
 
-	guide_btn.clicked.connect(show_guide)
-	browse_btn.clicked.connect(on_browse)
-	add_target.clicked.connect(append_target)
-	target_edit.textChanged.connect(lambda text: binding_state.setText(u"尚未写入 · 请点「写入绑定」"))
-	set_box.currentTextChanged.connect(show_binding)
-	save_binding.clicked.connect(lambda: update_binding())
-	remove_binding.clicked.connect(lambda: update_binding(remove=True))
-	skm_chk.toggled.connect(lambda checked: on_scan())
-	only_sel_chk.toggled.connect(lambda checked: on_scan())
-	scan_btn.clicked.connect(lambda: on_scan())
-	export_btn.clicked.connect(on_export)
 
-	on_scan()
-	dlg.show()
-	return dlg
+main = ZionToolMain
 
 
 if __name__ == "__main__" and sys.argv[1:2] == ["--export-skm"]:
