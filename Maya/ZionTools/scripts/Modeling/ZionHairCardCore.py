@@ -20,10 +20,11 @@ from functools import lru_cache
 from dataclasses import dataclass, field
 import json
 import math
+import re
 import os
 import numpy as np
 
-TOOL_VERSION = "1.4.3"
+TOOL_VERSION = "1.4.5"
 
 SPEC_PATH = os.path.normpath(
 	os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "presets", "ZionHairCardSpec.json")
@@ -45,6 +46,15 @@ def save_spec(spec_data, path=None):
 		json.dump(spec_data, f, ensure_ascii=False, indent="\t")
 
 
+def udim_path(texture, tile):
+	"""只识别文件名末尾的 .1001 / _1001 / -1001，目录或版本号不参与替换。"""
+	base, ext = os.path.splitext(texture)
+	match = re.search(r"(?<=[._-])(1[0-9]{3})$",base)
+	if match and int(match.group()) >= 1001:
+		return base[:match.start()] + str(tile) + ext
+	return texture
+
+
 @dataclass
 class UVSlot:
 	"""发片图集单个条带槽位定义（Maya UV 空间 [0, 1]）。"""
@@ -56,10 +66,10 @@ class UVSlot:
 	weight: float = 1.0
 	width_hint: float = 1.0
 	udim: int = 1001
-	rotation: int = 0
+	rotation: float = 0.
 
 	def map_uv(self, u, v):
-		"""先在槽内按 90° 倍数逆时针旋转，再平移到指定 UDIM。"""
+		"""在标准化槽内旋转并等比缩至边界内，再映射至目标 UDIM。"""
 		tile = self.udim - 1001
 		if self.rotation == 90:
 			u, v = 1. - v, u
@@ -67,6 +77,12 @@ class UVSlot:
 			u, v = 1. - u, 1. - v
 		elif self.rotation == 270:
 			u, v = v, 1. - u
+		elif self.rotation:
+			angle = math.radians(self.rotation)
+			c, s = math.cos(angle), math.sin(angle)
+			scale = abs(c)+abs(s)
+			x, y = u-.5, v-.5
+			u, v = .5+(x*c-y*s)/scale, .5+(x*s+y*c)/scale
 		return (tile % 10 + self.u_min + u * (self.u_max - self.u_min),
 				tile // 10 + self.v_min + v * (self.v_max - self.v_min))
 
@@ -80,7 +96,7 @@ class UVSlot:
 			"weight": float(self.weight),
 			"width_hint": float(self.width_hint),
 			"udim": int(self.udim),
-			"rotation": int(self.rotation),
+			"rotation": float(self.rotation),
 		}
 
 	@classmethod
@@ -94,7 +110,7 @@ class UVSlot:
 			weight=float(data.get("weight", 1.0)),
 			width_hint=float(data.get("width_hint", 1.0)),
 			udim=max(1001, min(1999, int(data.get("udim", 1001)))),
-			rotation=(int(data.get("rotation", 0)) // 90 * 90) % 360,
+			rotation=float(data.get("rotation", 0)) % 360,
 		)
 
 
@@ -209,6 +225,24 @@ class CardLayerConfig:
 	custom_profile_elements: list = field(default_factory=lambda: [
 		[[-0.5, 0.0, 0.0], [-0.25, 0.16, 0.25], [0.0, 0.03, 0.5], [0.25, 0.16, 0.75], [0.5, 0.0, 1.0]]
 	])
+	width_subdivisions: int = 1
+	taper: float = 1.
+	root_twist_deg: float = 0.
+	arch_ramp: list = field(default_factory=lambda: [[0., 1.], [1., 1.]])
+	tube_scale_x: float = 1.
+	tube_scale_z: float = 1.
+	cross_tube: bool = False
+	cross_tube_size: float = .5
+	braid_mode: str = "braid"
+	braid_reverse: bool = False
+	braid_scale: float = 1.
+	custom_end_elements: list = field(default_factory=list)
+	profile_blend: list = field(default_factory=lambda: [[0., 0.], [1., 1.]])
+	tube_caps: str = "none"
+	wall_segments: int = 1
+	wall_uv: bool = False
+	wall_hard: bool = False
+	contact_limit: float = 0.
 
 	def to_dict(self):
 		return {
@@ -225,7 +259,7 @@ class CardLayerConfig:
 			"profile": str(self.profile),
 			"arch_depth": float(self.arch_depth),
 			"width_cm": float(self.width_cm),
-			"width_ramp": [[float(t), float(v)] for t, v in self.width_ramp],
+			"width_ramp": _ramp_data(self.width_ramp),
 			"width_random": float(self.width_random),
 			"root_embed_cm": float(self.root_embed_cm),
 			"scalp_normal_blend": float(self.scalp_normal_blend),
@@ -241,8 +275,8 @@ class CardLayerConfig:
 			"vertex_color_map": dict(self.vertex_color_map),
 			"seed": int(self.seed),
 			"source_kind": str(self.source_kind),
-			"twist_ramp": [[float(t), float(v)] for t, v in self.twist_ramp],
-			"uv_spacing": [list(pair) for pair in self.uv_spacing],
+			"twist_ramp": _ramp_data(self.twist_ramp),
+			"uv_spacing": _ramp_data(self.uv_spacing),
 			"shell_slots": list(self.shell_slots),
 			"shell_flips": list(self.shell_flips),
 			"thickness_cm": float(self.thickness_cm),
@@ -257,6 +291,27 @@ class CardLayerConfig:
 			"tube_sides": int(self.tube_sides),
 			"braid_turns": float(self.braid_turns),
 			"braid_strands": int(self.braid_strands),
+			"width_subdivisions": int(self.width_subdivisions),
+			"taper": float(self.taper),
+			"root_twist_deg": float(self.root_twist_deg),
+			"arch_ramp": _ramp_data(self.arch_ramp),
+			"tube_scale_x": float(self.tube_scale_x),
+			"tube_scale_z": float(self.tube_scale_z),
+			"cross_tube": bool(self.cross_tube),
+			"cross_tube_size": float(self.cross_tube_size),
+			"tube_caps": self.tube_caps,
+			"wall_segments": int(self.wall_segments),
+			"wall_uv": bool(self.wall_uv),
+			"wall_hard": bool(self.wall_hard),
+			"contact_limit": float(self.contact_limit),
+			"braid_mode": str(self.braid_mode),
+			"braid_reverse": bool(self.braid_reverse),
+			"braid_scale": float(self.braid_scale),
+			"profile_blend": _ramp_data(self.profile_blend),
+			"custom_end_elements": [
+				[[float(p[0]), float(p[1]), float(p[2])] for p in elem]
+				for elem in (self.custom_end_elements or [])
+			],
 			"custom_profile_elements": [
 				[[float(p[0]), float(p[1]), float(p[2])] for p in elem]
 				for elem in (self.custom_profile_elements or [])
@@ -312,6 +367,24 @@ class CardLayerConfig:
 			tube_sides=int(data.get("tube_sides", default.tube_sides)),
 			braid_turns=float(data.get("braid_turns", default.braid_turns)),
 			braid_strands=int(data.get("braid_strands", default.braid_strands)),
+			width_subdivisions=max(1, min(8, int(data.get("width_subdivisions", default.width_subdivisions)))),
+			taper=max(.01, min(5., float(data.get("taper", default.taper)))),
+			root_twist_deg=float(data.get("root_twist_deg", default.root_twist_deg)),
+			arch_ramp=list(data.get("arch_ramp", default.arch_ramp)),
+			tube_scale_x=max(.05, min(5., float(data.get("tube_scale_x", default.tube_scale_x)))),
+			tube_scale_z=max(.05, min(5., float(data.get("tube_scale_z", default.tube_scale_z)))),
+			cross_tube=bool(data.get("cross_tube", default.cross_tube)),
+			tube_caps=data.get("tube_caps") if data.get("tube_caps") in ("root", "tip", "both") else "none",
+			wall_segments=max(1, min(8, int(data.get("wall_segments", 1)))),
+			wall_uv=bool(data.get("wall_uv", False)),
+			wall_hard=bool(data.get("wall_hard", False)),
+			contact_limit=max(0., min(1., float(data.get("contact_limit", 0.)))),
+			cross_tube_size=max(.1, min(1., float(data.get("cross_tube_size", default.cross_tube_size)))),
+			braid_mode="rope" if data.get("braid_mode", default.braid_mode) == "rope" else "braid",
+			braid_reverse=bool(data.get("braid_reverse", default.braid_reverse)),
+			braid_scale=max(.1, min(5., float(data.get("braid_scale", default.braid_scale)))),
+			profile_blend=list(data.get("profile_blend", default.profile_blend)),
+			custom_end_elements=list(data.get("custom_end_elements", [])),
 			custom_profile_elements=list(data.get("custom_profile_elements", default.custom_profile_elements)),
 		)
 
@@ -331,6 +404,9 @@ class CardMeshData:
 	card_slot_indices: list = field(default_factory=list)
 	card_length_segments: list = field(default_factory=list)
 	stats: dict = field(default_factory=dict)
+	uv0_connects: np.ndarray = None
+	card_uv_ranges: list = field(default_factory=list)
+	hard_faces: list = field(default_factory=list)
 
 
 def _normalize(v, fallback=None):
@@ -620,15 +696,43 @@ def resample_curve_curvature_adaptive(points, num_segments, bend_bias=0.65):
 	return _resample_curves(pts[None], rows, bend_bias)[0]
 
 
+RAMP_MODES = ("linear", "smooth", "spline", "step")
+
+
+def _ramp_data(points):
+	"""兼容旧版二元点。第三项可指定此点到下一点的插值。"""
+	return [[float(p[0]), float(p[1])] + ([p[2]] if len(p) > 2 and p[2] in RAMP_MODES[1:] else [])
+			for p in points]
+
+
 def evaluate_ramp(ramp_points, t_values):
-	"""求值 1D Ramp 控制曲线 [(t, value), ...]。"""
-	t_arr = np.asarray(t_values, dtype=np.float64)
+	"""逐段采样。样条使用限幅切线，在单调区间内避免过冲。"""
+	t = np.asarray(t_values, dtype=np.float64)
 	if not ramp_points:
-		return np.ones_like(t_arr, dtype=np.float64)
-	pts = sorted([(float(p[0]), float(p[1])) for p in ramp_points], key=lambda x: x[0])
-	xs = np.array([p[0] for p in pts], dtype=np.float64)
-	ys = np.array([p[1] for p in pts], dtype=np.float64)
-	return np.interp(np.clip(t_arr, 0.0, 1.0), xs, ys)
+		return np.ones_like(t)
+	pts = sorted(_ramp_data(ramp_points), key=lambda p: p[0])
+	x, y = np.asarray([p[:2] for p in pts]).T
+	if len(pts) < 2 or all(len(p) == 2 for p in pts):
+		return np.interp(np.clip(t, 0., 1.), x, y)
+	h = np.diff(x)
+	if np.any(h <= 0.):
+		raise ValueError("曲线控制点的位置必须互不重叠。")
+	t = np.clip(t, x[0], x[-1])
+	i = np.clip(np.searchsorted(x, t, side="right") - 1, 0, len(x) - 2)
+	q = (t - x[i]) / h[i]
+	mode = np.array([p[2] if len(p) > 2 else "linear" for p in pts])[i]
+	smooth = q*q*(3. - 2.*q)
+	fraction = np.where(mode == "step", (q >= 1.).astype(float), np.where(mode == "smooth", smooth, q))
+	value = y[i] + (y[i+1] - y[i]) * fraction
+	if np.any(mode == "spline"):
+		d = np.diff(y) / h
+		slopes = np.zeros_like(y)
+		slopes[0], slopes[-1] = d[0], d[-1]
+		a, b = d[:-1], d[1:]
+		np.divide(2.*a*b, a+b, out=slopes[1:-1], where=a*b > 0.)
+		cubic = y[i] + (y[i+1]-y[i])*smooth + h[i]*q*(1.-q)*((1.-q)*slopes[i]-q*slopes[i+1])
+		value = np.where(mode == "spline", cubic, value)
+	return value
 
 
 def _dot(a, b):
@@ -835,6 +939,69 @@ def _profile_template(profile, arch_depth, tube_sides=4, custom_profile_elements
 	return [{"u_fracs": [0.0, 0.5, 1.0], "lat_offsets": [-0.5, 0.0, 0.5], "arch_offsets": [0.0, arch, 0.0], "extra_rot": 0.0, "is_tube": False}]
 
 
+def profile_sections(config):
+	"""生成实际截面列表。建网、局部更新、顶点色及端点选择共用相同列序。"""
+	profile = config.profile.lower()
+	if profile == "braid":
+		rope = config.braid_mode == "rope"
+		base = _profile_template("tube" if rope else "v_arc", .7, config.tube_sides)
+		specs = base * max(2, min(8, int(config.braid_strands)))
+	else:
+		specs = _profile_template(profile, 1., config.tube_sides, config.custom_profile_elements)
+		if profile == "cross" and config.cross_tube:
+			specs.extend(_profile_template("tube", 1., config.tube_sides))
+	factor = max(1, min(8, int(config.width_subdivisions)))
+	if factor > 1:
+		for i, spec in enumerate(specs):
+			if spec["is_tube"]:
+				continue
+			# 每条横向边分别等分，保留原始折点和自定义 U 坐标。
+			size = len(spec["u_fracs"])
+			domain = np.arange(size)
+			query = np.linspace(0., size - 1, (size - 1)*factor + 1)
+			specs[i] = dict(spec)
+			for name in ("u_fracs", "lat_offsets", "arch_offsets"):
+				specs[i][name] = np.interp(query, domain, spec[name])
+	if profile == "custom" and config.custom_end_elements:
+		# 根部决定列数与 UV。按点序重采样梢部，避免沿发长改变拓扑。
+		if len(config.custom_end_elements) != len(specs):
+			raise ValueError("根部和梢部的截面壳数必须相同。")
+		for spec, end in zip(specs, config.custom_end_elements):
+			if len(end) < 2:
+				raise ValueError("梢部截面的每个壳至少需要两点。")
+			domain = np.arange(len(end))
+			query = np.linspace(0., len(end) - 1, len(spec["u_fracs"]))
+			spec["end_lat"] = np.interp(query, domain, [p[0] for p in end])
+			spec["end_arch"] = np.interp(query, domain, [p[1] for p in end])
+	return specs
+
+
+def section_layout(config):
+	"""各壳顶点布局，附带厚度细分新增的周边环数量。"""
+	for section in profile_sections(config):
+		u = section["u_fracs"]
+		tube = section["is_tube"]
+		yield (u[:-1] if tube and config.tube_caps != "none" else u), 0
+		if config.thickness_cm > 0 and not tube:
+			yield u, config.wall_segments - 1
+
+
+@lru_cache(maxsize=128)
+def _wall_loop(rows, cols):
+	"""按正面边界顺序走一圈。中间环只添加周边点，内部没有孤立顶点。"""
+	grid = np.arange(rows*cols, dtype=np.int32).reshape(rows, cols)
+	return np.concatenate((grid[:-1, 0], grid[-1, :-1], grid[:0:-1, -1], grid[0, :0:-1]))
+
+
+def section_indices(layout, rows):
+	"""局部栅格索引供顶点色重刷和根梢选择复用。"""
+	for u, rings in layout:
+		grid = np.arange(rows*len(u), dtype=np.int32)
+		if rings:
+			grid = np.concatenate((grid, np.tile(_wall_loop(rows, len(u)), rings)))
+		yield np.asarray(u), grid
+
+
 def _batch_curvature(points):
 	v = np.diff(points, axis=1)
 	length = np.linalg.norm(v, axis=2, keepdims=True)
@@ -867,6 +1034,82 @@ def _quad_grid(rows, cols, solid):
 	return np.concatenate((front, front[:, ::-1] + size, sides))
 
 
+@lru_cache(maxsize=256)
+def _shell_grid(rows, cols, caps, solid, steps, wall_uv, hard):
+	"""局部面和面角索引。管身共用接缝顶点，UV 保留两列；管盖使用独立投影。"""
+	if caps != "none":
+		n = cols - 1
+		uv = _quad_grid(rows, cols, False).ravel()
+		verts = (uv // cols) * n + (uv % cols) % n
+		ends = []
+		if caps in ("root", "both"):
+			ends.append(np.arange(n, dtype=np.int32))
+		if caps in ("tip", "both"):
+			ends.append(rows*n - 1 - np.arange(n, dtype=np.int32))
+		first = len(uv) // 4
+		counts = np.full(first + len(ends), 4, dtype=np.int32)
+		counts[first:] = n
+		extra = np.arange(rows*cols, rows*cols+n*len(ends), dtype=np.int32)
+		return counts, np.concatenate([verts] + ends), np.concatenate((uv, extra)), tuple(range(first, len(counts)))
+	quads = _quad_grid(rows, cols, solid)
+	first = 2 * (rows-1) * (cols-1)
+	if solid and (steps > 1 or wall_uv):
+		rim = _wall_loop(rows, cols)
+		inner = np.arange((steps-1)*len(rim), dtype=np.int32).reshape(steps-1, len(rim))
+		loops = np.vstack((rim, inner + 2*rows*cols, rim + rows*cols))
+		nxt = np.roll(loops, -1, axis=1)
+		walls = np.stack((nxt[:-1], loops[:-1], loops[1:], nxt[1:]), axis=-1)
+		quads = np.concatenate((quads[:first], walls.reshape(-1, 4)))
+	verts = quads.ravel()
+	uv = verts
+	if solid and wall_uv:
+		wall = _quad_grid(steps+1, len(rim)+1, False)[:, [3, 0, 1, 2]]
+		uv = np.concatenate((quads[:first].ravel(), wall.ravel() + 2*rows*cols))
+	flat = tuple(range(first, len(quads))) if solid and hard else ()
+	return np.full(len(quads), 4, dtype=np.int32), verts, uv, flat
+
+
+def _shell_data(config, arrays, rows, cols, tube, slots, ids, flip):
+	vertices, normals, uv, uv1, colors = arrays
+	count = len(vertices)
+	caps = config.tube_caps if tube else "none"
+	solid = config.thickness_cm > 0 and not tube
+	steps = config.wall_segments
+	topology = _shell_grid(rows, cols, caps, solid, steps, config.wall_uv, config.wall_hard)
+	if caps != "none":
+		# 封口采用槽内圆形投影，端盖的缝与侧面 UV 解耦。
+		n = cols - 1
+		angle = np.arange(n) * (2.*math.pi/n)
+		x, y = .5+.5*np.cos(angle), .5+.5*np.sin(angle)
+		disks = np.empty((count, n, 2))
+		for slot in np.unique(ids):
+			mask = ids == slot
+			u, v = slots[slot].map_uv(np.where(flip[mask, None], 1.-x, x), y)
+			disks[mask, :, 0], disks[mask, :, 1] = u, v
+		parts = [uv]
+		if caps in ("root", "both"):
+			parts.append(disks)
+		if caps in ("tip", "both"):
+			parts.append(disks[:, ::-1])
+		def weld(a):
+			return a.reshape(count, rows, cols, -1)[:, :, :-1].reshape(count, rows*n, -1)
+		return (weld(vertices), weld(normals), np.concatenate(parts, axis=1), weld(uv1), weld(colors)), topology
+	if not solid:
+		return arrays, topology
+	back = (vertices - config.thickness_cm * normals, -normals, uv, uv1, colors)
+	parts = [arrays, back]
+	if steps > 1 or config.wall_uv:
+		rim = _wall_loop(rows, cols)
+		for k in range(1, steps):
+			parts.append((vertices[:, rim] - (config.thickness_cm*k/steps)*normals[:, rim],
+				normals[:, rim], uv[:, rim], uv1[:, rim], colors[:, rim]))
+	data = [np.concatenate(a, axis=1) for a in zip(*parts)]
+	if config.wall_uv:
+		grid = _map_uv_grid(slots, ids, flip, np.linspace(0., 1., len(rim)+1), np.linspace(0., 1., steps+1))
+		data[2] = np.concatenate((uv, uv, grid.reshape(count, -1, 2)), axis=1)
+	return data, topology
+
+
 @lru_cache(maxsize=32768)
 def _card_samples(seed, original_index):
 	"""仅缓存随机原始样本，图层参数和覆写仍即时求值。"""
@@ -886,7 +1129,8 @@ def _card_parameters(strands, indices, config, slots):
 	twist += [ov["twist_offset_deg"] for ov in overrides]
 	tip = np.asarray([config.twist_tip_deg + ov["twist_tip_offset_deg"] for ov in overrides])
 	tilt = np.asarray([config.tilt_deg + ov["tilt_offset_deg"] for ov in overrides])
-	arch = np.asarray([config.arch_depth * ov["arch_scale"] for ov in overrides])
+	arch_base = 1. if config.profile.lower() == "custom" else config.arch_depth
+	arch = np.asarray([arch_base * ov["arch_scale"] for ov in overrides])
 
 	# 与单卡 Generator.choice(..., p=...) 保持同一随机序列；
 	# 显式槽位、单槽、按宽度选择均不消耗一次抽样。
@@ -955,7 +1199,8 @@ def _evaluate_group(strands, indices, config, slots, rows, scalp, roots, scalp_u
 	"""同分段、同输入形状的卡片共享纵向采样和横截面；计算轴依次为卡、行、列、通道。"""
 	count = len(strands)
 	t = np.linspace(0., 1., rows)
-	width_curve = evaluate_ramp(config.width_ramp, t)
+	width_curve = evaluate_ramp(config.width_ramp, t) * (1. + (config.taper - 1.) * t)
+	arch_curve = evaluate_ramp(config.arch_ramp, t)
 	ramp = evaluate_ramp(config.twist_ramp, t) if config.twist_ramp else t
 	spacing = evaluate_ramp(config.uv_spacing, t)
 	spacing[0], spacing[-1] = 0., 1.
@@ -969,15 +1214,19 @@ def _evaluate_group(strands, indices, config, slots, rows, scalp, roots, scalp_u
 		scalp = _unit(_interp_channels(scalp, rows))
 	uv1_base = roots[:, None, None, :] if scalp_uvs is None else _interp_channels(scalp_uvs, rows)[:, :, None, :]
 	width, twist, tip, tilt, depth, slot_ids, flips, card_rand = _card_parameters(strands, indices, config, slots)
-	_, normal, across = _solve_frames(points, scalp, config.scalp_normal_blend, twist, tip, tilt, ramp)
+	_, normal, across = _solve_frames(points, scalp, config.scalp_normal_blend,
+		twist + config.root_twist_deg, tip - config.root_twist_deg, tilt, ramp)
 
 	braid = str(config.profile).lower() == "braid"
+	specs = profile_sections(config)
+	if "end_lat" in specs[0]:
+		blend = np.clip(evaluate_ramp(config.profile_blend, t), 0., 1.)[:, None]
+	rope = braid and config.braid_mode == "rope"
 	if braid:
-		specs = _profile_template("v_arc", .7) * max(2, min(5, int(config.braid_strands)))
 		amplitude = .32 * width[:, None] * width_curve
-		width = width * .52
-	else:
-		specs = _profile_template(config.profile, 1., config.tube_sides, config.custom_profile_elements)
+		# 圆股半径跟随相邻股间距，避免股数增加时默认相交。
+		scale = .60 * math.sin(math.pi / len(specs)) if rope else .52
+		width = width * (scale * config.braid_scale)
 	width_rows = width[:, None, None] * width_curve[:, None]
 	strength = min(1., config.curvature_strength)
 	curvature = None
@@ -985,14 +1234,15 @@ def _evaluate_group(strands, indices, config, slots, rows, scalp, roots, scalp_u
 		curvature = _batch_curvature(points)
 
 	ribbons = []
-	faces = []
-	offset = 0
+	counts, faces, uv_ids, hard_faces = [], [], [], []
+	offset = uv_offset = face_offset = 0
 	for shell, spec in enumerate(specs):
 		center = points
 		if braid:
-			phase = 2. * math.pi * max(.5, config.braid_turns) * t + 2. * math.pi * shell / len(specs)
+			phase = 2. * math.pi * (max(.5, config.braid_turns) * t * (-1 if config.braid_reverse else 1) + shell / len(specs))
 			center = points + across * (amplitude * np.sin(phase))[..., None]
-			center += normal * (.45 * amplitude * np.sin(2. * phase))[..., None]
+			lift = np.cos(phase) if rope else .45 * np.sin(2. * phase)
+			center += normal * (amplitude * lift)[..., None]
 
 		ni, bi = normal, across
 		rot = spec["extra_rot"]
@@ -1002,14 +1252,18 @@ def _evaluate_group(strands, indices, config, slots, rows, scalp, roots, scalp_u
 		tube = spec["is_tube"]
 		u = np.asarray(spec["u_fracs"])
 		lat_offsets = np.asarray(spec["lat_offsets"])
-		lat = width_rows * lat_offsets
 		arch = np.asarray(spec["arch_offsets"])
+		if "end_lat" in spec:
+			lat_offsets = lat_offsets + blend * (spec["end_lat"] - lat_offsets)
+			arch = arch + blend * (spec["end_arch"] - arch)
+		lat = width_rows * lat_offsets
 		if tube:
-			arch = width_rows * arch
+			scale = config.cross_tube_size if config.profile == "cross" else 1.
+			lat = lat * (scale * config.tube_scale_x)
+			arch = width_rows * arch * (scale * config.tube_scale_z)
 		else:
-			if not spec.get("custom"):
-				arch = depth[:, None, None] * arch
-			arch = arch * np.maximum(.1, width_curve)[:, None]
+			arch = depth[:, None, None] * arch
+			arch = arch * (np.maximum(.1, width_curve) * arch_curve)[:, None]
 
 		# 内弯侧靠近曲率中心时平滑收窄，保持防翻折校正与旧实现一致。
 		if curvature is not None:
@@ -1025,14 +1279,22 @@ def _evaluate_group(strands, indices, config, slots, rows, scalp, roots, scalp_u
 			for r in np.flatnonzero(t < config.contact_falloff):
 				weight = config.root_contact * (1. - _smoothstep(0., config.contact_falloff, t[r]))
 				for line in vertices[:, r]:
-					for pos in line:
-						pos += weight * (project_root(pos, config.root_embed_cm) - pos)
+					projected = np.array([project_root(pos, config.root_embed_cm) for pos in line])
+					delta = projected - line
+					if config.contact_limit > 0.:
+						# 保留整体平移，仅限制相邻点位移差。对整行用同一比例避免一侧撕裂。
+						lengths = np.linalg.norm(np.diff(line, axis=0), axis=1)
+						diff = np.linalg.norm(np.diff(delta, axis=0), axis=1)
+						ratio = np.min(lengths * config.contact_limit / np.maximum(diff, 1e-10))
+						center_delta = np.mean(delta, axis=0)
+						delta = center_delta + min(1., ratio) * (delta - center_delta)
+					line += weight * delta
 		if tube:
 			tx, ty = np.asarray(spec["tube_normals"]).T
-			normals = _unit(bi * tx[:, None] + ni * ty[:, None])
+			normals = _unit(bi * (tx / config.tube_scale_x)[:, None] + ni * (ty / config.tube_scale_z)[:, None])
 		else:
 			slope = .35 * lat_offsets
-			if len(u) <= 2:
+			if len(u) <= 2 or "end_arch" in spec or (config.width_subdivisions > 1 and not np.any(spec["arch_offsets"])):
 				slope = np.where(np.abs(arch) > 1e-6, slope, 0.)
 			normals = _unit(ni + bi * slope[..., None])
 
@@ -1044,15 +1306,20 @@ def _evaluate_group(strands, indices, config, slots, rows, scalp, roots, scalp_u
 		colors = _color_grid(config, t, u, card_rand)
 
 		front = tuple(a.reshape(count, -1, a.shape[-1]) for a in (vertices, normals, uv0, uv1, colors))
-		ribbons.append(front)
-		solid = config.thickness_cm > 0 and not tube
-		if solid:
-			ribbons.append((front[0] - config.thickness_cm * front[1], -front[1], *front[2:]))
-		faces.append(_quad_grid(rows, len(u), solid) + offset)
-		offset += rows * len(u) * (2 if solid else 1)
+		arrays, topology = _shell_data(config, front, rows, len(u), tube, slots, ids, flip)
+		ribbons.append(arrays)
+		sizes, corners, uv_corners, hard = topology
+		counts.append(sizes)
+		faces.append(corners + offset)
+		uv_ids.append(faces[-1] if uv_corners is corners and uv_offset == offset else uv_corners + uv_offset)
+		hard_faces.extend(face_offset + idx for idx in hard)
+		offset += arrays[0].shape[1]
+		uv_offset += arrays[2].shape[1]
+		face_offset += len(sizes)
 
 	data = tuple(np.concatenate(arrays, axis=1) for arrays in zip(*ribbons)) if len(ribbons) > 1 else ribbons[0]
-	return data, np.concatenate(faces), slot_ids
+	separate = any(a is not b for a, b in zip(faces, uv_ids))
+	return data, np.concatenate(counts), np.concatenate(faces), np.concatenate(uv_ids) if separate else None, hard_faces, slot_ids
 
 
 def build_single_card_geometry(
@@ -1075,6 +1342,7 @@ def build_single_card_geometry(
 		"vertices": mesh.vertices, "normals": mesh.normals,
 		"uv0": mesh.uv0, "uv1": mesh.uv1, "vertex_colors": mesh.vertex_colors,
 		"poly_counts": mesh.poly_counts, "poly_connects": mesh.poly_connects,
+		"uv0_connects": mesh.uv0_connects, "hard_faces": mesh.hard_faces,
 		"slot_index": mesh.card_slot_indices[0], "length_segments": mesh.card_length_segments[0],
 	}
 
@@ -1130,7 +1398,10 @@ def build_cards_mesh_data(
 		else:
 			segments = resolve_card_length_segments(strand.points, config)
 			if braid:
-				segments = min(32, max(segments, int(round(max(1., config.braid_turns) * 4.))))
+				if config.braid_mode == "rope":
+					segments = min(96, max(segments, int(math.ceil(config.braid_turns * 8.))))
+				else:
+					segments = min(32, max(segments, int(round(max(1., config.braid_turns) * 4.))))
 		sn = _optional_at(scalp_normals_per_strand, i)
 		uv = _optional_at(vertex_scalp_uvs_per_strand, i) if config.uv1_mode == "per_vertex" else None
 		sn_count = len(sn) if sn is not None and len(sn) >= 2 else 0
@@ -1142,6 +1413,8 @@ def build_cards_mesh_data(
 	n = len(strands)
 	vertex_count = np.empty(n, dtype=np.int32)
 	face_count = np.empty(n, dtype=np.int32)
+	corner_count = np.empty_like(face_count)
+	uv_count_per_card = np.empty_like(face_count)
 	card_slot_indices = np.empty(n, dtype=np.int32)
 	card_length_segments = np.empty(n, dtype=np.int32)
 	blocks = []
@@ -1161,44 +1434,61 @@ def build_cards_mesh_data(
 					root = strands[i].root_uv
 				roots.append(root if root is not None else (.5, .5))
 
-			arrays, faces, ids = _evaluate_group(
+			arrays, sizes, faces, uv_ids, hard, ids = _evaluate_group(
 				batch, indices, config, slots, segments + 1, scalp, np.asarray(roots, dtype=np.float64),
 				scalp_uv, project_root,
 			)
 			vertex_count[chunk] = arrays[0].shape[1]
-			face_count[chunk] = len(faces)
+			face_count[chunk] = len(sizes)
+			corner_count[chunk] = len(faces)
+			uv_count_per_card[chunk] = arrays[2].shape[1]
 			card_slot_indices[chunk] = ids
 			card_length_segments[chunk] = segments
-			blocks.append((chunk, arrays, faces))
+			blocks.append((chunk, arrays, sizes, faces, uv_ids, hard))
 
-	# 保留空的第 0 个偏移量作为首卡起点，最后一个元素是总长度。
-	v_starts = np.zeros(n + 1, dtype=np.int32)
-	f_starts = np.zeros(n + 1, dtype=np.int32)
-	np.cumsum(vertex_count, out=v_starts[1:])
-	np.cumsum(face_count, out=f_starts[1:])
-	nv, nf = int(v_starts[-1]), int(f_starts[-1])
-	output = [np.empty((nv, a.shape[-1]), dtype=a.dtype) for a in blocks[0][1]]
-	connects = np.empty((nf, 4), dtype=np.int32)
-	for chunk, arrays, faces in blocks:
-		if chunk[-1] - chunk[0] + 1 == len(chunk):
-			# 常见的同分段图层可直接整块复制，无需逐卡拆解数组。
-			vertices = slice(v_starts[chunk[0]], v_starts[chunk[-1]+1])
-			quads = slice(f_starts[chunk[0]], f_starts[chunk[-1]+1])
-		else:
-			vertices = (v_starts[chunk, None] + np.arange(arrays[0].shape[1])).ravel()
-			quads = (f_starts[chunk, None] + np.arange(len(faces))).ravel()
-		for dst, src in zip(output, arrays):
-			dst[vertices] = src.reshape(-1, src.shape[-1])
-		connects[quads] = (faces + v_starts[chunk, None, None]).reshape(-1, 4)
+	# 拓扑、面角和 UV 各自连续，分段不同的卡按输入顺序回填。
+	def starts(counts):
+		offsets = np.zeros(n + 1, dtype=np.int32)
+		np.cumsum(counts, out=offsets[1:])
+		return offsets
 
-	v = v_starts.tolist()
-	f = f_starts.tolist()
+	vs, fs, cs, us = map(starts, (vertex_count, face_count, corner_count, uv_count_per_card))
+	nv, nf = int(vs[-1]), int(fs[-1])
+	output = [np.empty((us[-1] if i == 2 else nv, a.shape[-1]), dtype=a.dtype)
+			  for i, a in enumerate(blocks[0][1])]
+	counts = np.empty(nf, dtype=np.int32)
+	connects = np.empty(cs[-1], dtype=np.int32)
+	uv_connects = np.empty_like(connects) if blocks[0][4] is not None else None
+	hard_faces = []
+	for chunk, arrays, sizes, faces, uv_ids, hard in blocks:
+		def span(offsets, size):
+			if chunk[-1] - chunk[0] + 1 == len(chunk):
+				return slice(offsets[chunk[0]], offsets[chunk[-1]+1])
+			return (offsets[chunk, None] + np.arange(size)).ravel()
+
+		verts = span(vs, arrays[0].shape[1])
+		corners = span(cs, len(faces))
+		for i, (dst, src) in enumerate(zip(output, arrays)):
+			idx = span(us, src.shape[1]) if i == 2 and uv_connects is not None else verts
+			dst[idx] = src.reshape(-1, src.shape[-1])
+		counts[span(fs, len(sizes))] = np.tile(sizes, len(chunk))
+		connects[corners] = (faces + vs[chunk, None]).ravel()
+		if uv_connects is not None:
+			uv_connects[corners] = (uv_ids + us[chunk, None]).ravel()
+		if hard:
+			hard_faces.extend((np.asarray(hard) + fs[chunk, None]).ravel().tolist())
+
+	def ranges(offsets):
+		values = offsets.tolist()
+		return list(zip(values, values[1:]))
+
 	return CardMeshData(
 		vertices=output[0], normals=output[1], uv0=output[2], uv1=output[3], vertex_colors=output[4],
-		poly_counts=np.full(nf, 4, dtype=np.int32), poly_connects=connects.ravel(),
-		card_vertex_ranges=list(zip(v, v[1:])), card_face_ranges=list(zip(f, f[1:])),
+		poly_counts=counts, poly_connects=connects, uv0_connects=uv_connects, hard_faces=hard_faces,
+		card_vertex_ranges=ranges(vs), card_face_ranges=ranges(fs),
+		card_uv_ranges=ranges(us) if uv_connects is not None else [],
 		card_slot_indices=card_slot_indices.tolist(), card_length_segments=card_length_segments.tolist(),
-		stats={"cards": n, "vertices": nv, "faces": nf, "triangles": nf * 2},
+		stats={"cards": n, "vertices": nv, "faces": nf, "triangles": len(connects) - 2*nf},
 	)
 
 
@@ -1231,6 +1521,7 @@ def generate_lod_layer_configs(layer_configs, lod_preset):
 		cloned.bend_bias = target_bias
 		if target_profile == "flat":
 			cloned.profile = "flat"
+			cloned.width_subdivisions = 1
 			cloned.arch_depth = 0.0
 		out.append(cloned)
 	return out
@@ -2285,9 +2576,16 @@ def smooth_curve_points(points, iterations=2, strength=0.5, pin_root_count=1, pi
 
 
 def mirror_curve_points_x(points, overrides=None):
-	"""沿世界 X=0 对称面对曲线点列与单卡扭转覆写做镜像。"""
+	return mirror_curve_points(points, overrides)
+
+
+def mirror_curve_points(points, overrides=None, axis="X", plane=0.):
+	"""绕世界坐标平面镜像，保留曲线点序。"""
+	if axis not in ("X", "Y", "Z") or not math.isfinite(plane):
+		raise ValueError("请选择 X、Y 或 Z 轴并设置有效的镜像平面。")
+	dim = "XYZ".index(axis)
 	pts = np.asarray(points, dtype=np.float64).copy()
-	pts[:, 0] = -pts[:, 0]
+	pts[:, dim] = 2.*plane - pts[:, dim]
 	mirrored_ov = None
 	if isinstance(overrides, dict):
 		mirrored_ov = normalize_card_override(overrides)
@@ -2428,6 +2726,36 @@ def compute_sculpt_brush_weights(
 	if ft > 0:
 		weights[n - ft:] = 0.0
 	return weights
+
+
+def trim_at_cursor(points, screen, cursor, radius, pin_root=1):
+	"""找到屏幕上最近的可见控制线段，重采样保留部分，保持阶数和 CV 数量。"""
+	start = max(0, int(pin_root)-1)
+	if start >= len(points)-1:
+		return None
+	xy = np.asarray(screen[start:], dtype=float)
+	valid = np.isfinite(xy).all(axis=1)
+	indices = np.flatnonzero(valid[:-1] & valid[1:])
+	if not len(indices):
+		return None
+	a = xy[indices]
+	d = xy[indices+1] - a
+	t = np.clip(np.sum((cursor-a)*d,axis=1) / np.maximum(1e-8,np.sum(d*d,axis=1)), 0., 1.)
+	distance = np.linalg.norm(a + t[:,None]*d - cursor, axis=1)
+	i = np.argmin(distance)
+	if distance[i] > radius:
+		return None
+	k = indices[i] + start
+	end = points[k] + t[i]*(points[k+1]-points[k])
+	prefix = np.vstack((points[start:k+1], end))
+	arc = np.r_[0., np.cumsum(np.linalg.norm(np.diff(prefix,axis=0),axis=1))]
+	if arc[-1] < 1e-5 or (k == len(points)-2 and t[i] >= 1.-1e-6):
+		return None
+	result = points.copy()
+	distances = np.linspace(0.,arc[-1],len(result)-start)
+	for axis in range(3):
+		result[start:,axis] = np.interp(distances, arc, prefix[:,axis])
+	return result
 
 
 def apply_sculpt_brush_stroke(

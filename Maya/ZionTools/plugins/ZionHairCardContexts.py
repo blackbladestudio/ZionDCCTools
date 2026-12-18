@@ -560,12 +560,24 @@ class _BrushIndex:
 				keys.add(key)
 				self._tiles.setdefault(key, {}).setdefault(idx, []).append((x, y))
 
+		if get_ctx_config().get("sculpt_mode") == "trim":
+			# 剪刀还要命中稀疏 CV 之间的段。只在此模式下补充途经的屏幕块。
+			for a,b in zip(screen,screen[1:]):
+				if not np.isfinite([a,b]).all():
+					continue
+				steps = int(np.ceil(np.max(np.abs(b-a)) / self._TILE * 2))
+				for j in range(1,steps):
+					x,y = a + (b-a)*(j/steps)
+					key = int(x//self._TILE), int(y//self._TILE)
+					keys.add(key)
+					self._tiles.setdefault(key, {}).setdefault(idx, [])
+
 	def _refresh(self, view):
 		if self._invalid or self.layer["config"].name != get_ctx_config()["layer_name"]:
 			self._build()
 		if not self.layer:
 			return
-		camera = (tuple(view.modelViewMatrix()), tuple(view.projectionMatrix()), view.portWidth(), view.portHeight())
+		camera = (tuple(view.modelViewMatrix()), tuple(view.projectionMatrix()), view.portWidth(), view.portHeight(), get_ctx_config().get("sculpt_mode") == "trim")
 		dirty, self._dirty = self._dirty, set()
 		if camera != self._camera:
 			self._camera = camera
@@ -581,10 +593,13 @@ class _BrushIndex:
 			return []
 		sx, sy = center
 		indices = set()
+		trim = get_ctx_config().get("sculpt_mode") == "trim"
+		if trim:
+			radius += self._TILE * .5
 		for tx in range(int((sx - radius) // self._TILE), int((sx + radius) // self._TILE) + 1):
 			for ty in range(int((sy - radius) // self._TILE), int((sy + radius) // self._TILE) + 1):
 				for idx, points in self._tiles.get((tx, ty), {}).items():
-					if idx not in indices and any((x - sx)**2 + (y - sy)**2 < radius**2 for x, y in points):
+					if idx not in indices and (trim or any((x - sx)**2 + (y - sy)**2 < radius**2 for x, y in points)):
 						indices.add(idx)
 		out = []
 		for idx in sorted(indices):
@@ -685,6 +700,12 @@ class ZionHCSculptContext(omui.MPxSelectionContext):
 		hit_w = []
 		selecting = cfg.get("sculpt_mode") == "select"
 		for _, _, w_pts, s_pts, lock_root in sampled:
+			if cfg.get("sculpt_mode") == "trim":
+				cut = core.trim_at_cursor(w_pts, s_pts, (sx,sy), r_px, max(fr,lock_root)) if not ft else None
+				if cut is not None:
+					hit_pts.append(cut[-1])
+					hit_w.append(1.)
+				continue
 			ws = core.compute_sculpt_brush_weights(s_pts, (sx, sy), r_px, freeze_root_count=0 if selecting else max(fr, lock_root),
 												 freeze_tip_count=0 if selecting else ft)
 			for k, w in enumerate(ws):
@@ -715,6 +736,18 @@ class ZionHCSculptContext(omui.MPxSelectionContext):
 
 		sampled = _brush_index.samples(view, (sx, sy), r_px)
 		if not _brush_index.layer:
+			return
+		if cfg.get("sculpt_mode") == "trim":
+			if ft:
+				cmds.warning("按位置剪发需要将冻结梢部点数设为 0。")
+				return
+			self._trimmed = set()
+			self._stroke_layer_cfg = _brush_index.layer["config"]
+			self.is_dragging = True
+			self._drag_ref_world = None
+			cmds.undoInfo(openChunk=True,chunkName="ZionTrimCards")
+			self._undo_open = True
+			self._trim(event,sampled)
 			return
 		if cfg.get("sculpt_mode") == "select":
 			self.is_dragging = True
@@ -747,6 +780,33 @@ class ZionHCSculptContext(omui.MPxSelectionContext):
 		self._undo_open = True
 		self.update_hover_overlay(sx, sy, resizing=False)
 
+	def _trim(self, event, sampled):
+		layer = _brush_index.layer
+		if not layer or layer["config"] is not self._stroke_layer_cfg:
+			self.doRelease(event)
+			return
+		cfg = get_ctx_config()
+		dirty = []
+		try:
+			for idx, guide, pts, screen, locked in sampled:
+				if idx in self._trimmed:
+					continue
+				pinned = max(1,locked,cfg.get("freeze_root_count",1))
+				new = core.trim_at_cursor(pts, screen, event.position, cfg["radius_px"], pinned)
+				if new is None:
+					continue
+				to_ui = om.MDistance.internalToUI(1.)
+				for k in range(pinned,len(new)):
+					cmds.xform(f"{guide}.cv[{k}]",ws=True,t=(new[k]*to_ui).tolist())
+				self._trimmed.add(idx)
+				dirty.append(idx)
+			if dirty:
+				mayaio.update_cards_inplace(layer["config"].name,dirty,layer["config"],cfg.get("uv_slots") or [],
+					update_uv0=False,layer_record=layer,guides=_brush_index.guides,**mayaio.layer_bindings(layer))
+		except Exception:
+			self.doRelease(event)
+			raise
+
 	def _paint_selection(self, event, sampled):
 		hits = [item[1] for item in sampled]
 		if hits:
@@ -756,6 +816,11 @@ class ZionHCSculptContext(omui.MPxSelectionContext):
 				cmds.select(hits, add=True)
 
 	def doDrag(self, event, *_args):
+		if self.is_dragging and get_ctx_config().get("sculpt_mode") == "trim":
+			view = _active_view()
+			if view is not None:
+				self._trim(event, _brush_index.samples(view, event.position, get_ctx_config()["radius_px"]))
+			return
 		if self.is_dragging and get_ctx_config().get("sculpt_mode") == "select":
 			view = _active_view()
 			if view is not None:

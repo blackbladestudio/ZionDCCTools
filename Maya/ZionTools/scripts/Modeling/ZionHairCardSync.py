@@ -90,6 +90,7 @@ class SceneSync(QtCore.QObject):
 	"""同一 Maya 进程只安装一份。layer_name 仅为面板的当前层，不限制监听范围。"""
 
 	scene_opened = QtCore.Signal()
+	history_changed = QtCore.Signal()
 	enabled_changed = QtCore.Signal(bool)
 	_queued_mark = QtCore.Signal(object, bool)
 
@@ -126,7 +127,7 @@ class SceneSync(QtCore.QObject):
 		):
 			self._callbacks.append(sm.addCallback(event, handler))
 		for event in ("Undo", "Redo"):
-			self._callbacks.append(om.MEventMessage.addEventCallback(event, self._rescan))
+			self._callbacks.append(om.MEventMessage.addEventCallback(event, self._history))
 		self._callbacks.append(om.MNodeMessage.addNameChangedCallback(om.MObject.kNullObj, self._renamed))
 		self._opened()
 
@@ -207,6 +208,10 @@ class SceneSync(QtCore.QObject):
 			self.refresh()
 		layer = self._layers.get(layer_name)
 		return len(layer.guides) if layer else 0
+
+	def _history(self, *_):
+		self._rescan()
+		self.history_changed.emit()
 
 	def _rescan(self, *_):
 		self._refresh_needed = True

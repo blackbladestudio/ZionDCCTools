@@ -376,6 +376,15 @@ def icon(name, color=MUTED, size=16):
 			path((2, 8), (12, 3), (22, 8), (12, 13), (2, 8))
 			for y in (12, 16):
 				path((2, y), (12, y+5), (22, y))
+		elif name == "more":
+			p.setBrush(QtGui.QColor(color))
+			for x in (5,12,19):
+				p.drawEllipse(QtCore.QPointF(x,12),1.3,1.3)
+		elif name == "radial":
+			for a in range(8):
+				p.drawArc(QtCore.QRectF(3,3,18,18), (a*45+6)*16, 33*16)
+			p.setBrush(QtGui.QColor(color))
+			p.drawEllipse(QtCore.QPointF(12,12), 3, 3)
 		elif name == "dock":
 			p.drawRoundedRect(QtCore.QRectF(3, 4, 18, 16), 2, 2)
 			path((14, 4), (14, 20))
@@ -453,3 +462,252 @@ class LayerDelegate(QtWidgets.QStyledItemDelegate):
 			text = p.fontMetrics().elidedText(str(index.data(role) or ""), Qt.ElideRight, rect.width()-24)
 			p.drawText(rect.x()+12, rect.y()+y, rect.width()-24, 20, Qt.AlignVCenter | Qt.AlignLeft, text)
 		p.restore()
+
+
+
+class HairRadialMenu(QtWidgets.QWidget):
+	"""仅在唤起时接收鼠标。工具栏点击选取，热键按住划向目标并松开。"""
+	chosen = QtCore.Signal(str)
+
+	def __init__(self, pages, parent):
+		super().__init__(parent, Qt.Popup | Qt.FramelessWindowHint)
+		self.setAttribute(Qt.WA_TranslucentBackground)
+		self.setMouseTracking(True)
+		self.setFocusPolicy(Qt.StrongFocus)
+		self.setFixedSize(364, 364)
+		self.pages = pages
+		self.page = 0
+		self.hovered = -1
+		self.held = False
+
+	def popup(self, held=False):
+		if self.isVisible():
+			return
+		self.page, self.hovered, self.held = 0, -1, held
+		cursor = QtGui.QCursor.pos()
+		screen = QtGui.QGuiApplication.screenAt(cursor) or QtGui.QGuiApplication.primaryScreen()
+		bounds = screen.availableGeometry()
+		self.move(max(bounds.left(), min(cursor.x()-182, bounds.right()-363)),
+				  max(bounds.top(), min(cursor.y()-182, bounds.bottom()-363)))
+		self.show()
+		self.setFocus()
+		self.update()
+
+	@staticmethod
+	def _pos(event):
+		return event.position().toPoint() if hasattr(event,"position") else event.pos()
+
+	def _hit(self, pos):
+		import math
+		x, y = pos.x()-182, pos.y()-182
+		if x*x+y*y < 56**2:
+			return -1
+		return int((math.degrees(math.atan2(x, -y)) + 22.5) % 360 // 45)
+
+	def mouseMoveEvent(self, event):
+		self.hovered = self._hit(self._pos(event))
+		self.update()
+
+	def _choose(self, index):
+		self.hide()
+		if index >= 0:
+			self.chosen.emit(self.pages[self.page][1][index][1])
+
+	def _next(self):
+		self.page = (self.page+1) % len(self.pages)
+		self.update()
+
+	def mousePressEvent(self, event):
+		if event.button() == Qt.RightButton or not self.rect().contains(self._pos(event)):
+			self.hide()
+
+	def mouseReleaseEvent(self, event):
+		if event.button() != Qt.LeftButton or not self.isVisible():
+			return
+		index = self._hit(self._pos(event))
+		if index < 0:
+			self._next()
+		else:
+			self._choose(index)
+
+	def wheelEvent(self, event):
+		self._next()
+		event.accept()
+
+	def keyPressEvent(self, event):
+		if event.key() == Qt.Key_Escape:
+			self.hide()
+		elif event.key() in (Qt.Key_Tab, Qt.Key_Space):
+			self._next()
+		elif Qt.Key_1 <= event.key() <= Qt.Key_8:
+			self._choose(event.key()-Qt.Key_1)
+		event.accept()
+
+	def keyReleaseEvent(self, event):
+		if (self.held and self.isVisible() and not event.isAutoRepeat() and
+				event.key() not in (Qt.Key_Control, Qt.Key_Shift, Qt.Key_Alt, Qt.Key_Meta, Qt.Key_Tab, Qt.Key_Space)):
+			self._choose(self.hovered)
+		event.accept()
+
+	def paintEvent(self, event):
+		import math
+		p = QtGui.QPainter(self)
+		p.setRenderHint(QtGui.QPainter.Antialiasing)
+		p.translate(182,182)
+		title, entries = self.pages[self.page]
+		p.setPen(Qt.NoPen)
+		p.setBrush(QtGui.QColor(18,23,30,245))
+		p.drawEllipse(QtCore.QPointF(),179,179)
+		font = p.font()
+		for i,(label,_) in enumerate(entries):
+			active = self.hovered == i
+			p.setPen(Qt.NoPen)
+			p.setBrush(QtGui.QColor("#71dac4" if active else "#303945"))
+			p.drawPie(QtCore.QRectF(-173,-173,346,346), (68-i*45)*16, 44*16)
+			r = math.radians(i*45)
+			x,y = math.sin(r)*118,-math.cos(r)*118
+			font.setBold(active)
+			p.setFont(font)
+			p.setPen(QtGui.QColor("#13322e" if active else TEXT))
+			p.drawText(QtCore.QRectF(x-49,y-10,98,24),Qt.AlignCenter,label)
+			p.setPen(QtGui.QColor("#27594e" if active else MUTED))
+			p.drawText(QtCore.QRectF(x-14,y-30,28,20),Qt.AlignCenter,str(i+1))
+		p.setPen(Qt.NoPen)
+		p.setBrush(QtGui.QColor("#171e26"))
+		p.drawEllipse(QtCore.QPointF(),58,58)
+		p.setPen(QtGui.QColor(ACCENT))
+		p.drawText(QtCore.QRectF(-55,-24,110,24),Qt.AlignCenter,title)
+		p.setPen(QtGui.QColor(MUTED))
+		p.drawText(QtCore.QRectF(-55,1,110,22),Qt.AlignCenter,"滚轮换页")
+		p.end()
+
+
+class HairGuide(QtWidgets.QDialog):
+	"""离线手册按二级标题分章，正文和截图均从安装目录读取。"""
+	def __init__(self, parent):
+		super().__init__(parent)
+		self.setWindowTitle("Zion 发片工具  ·  使用手册")
+		self.resize(940, 760)
+		self.setMinimumSize(610, 410)
+		self.folder = Path(__file__).resolve().parents[2] / "docs"
+		manual = (self.folder / "ZionHairCardGuide.md").read_text(encoding="utf-8")
+		self.chapters = {}
+		for part in manual.split("\n## ")[1:]:
+			title = part.splitlines()[0]
+			self.chapters[title.split()[0]] = (title, "## " + part)
+		outer = QtWidgets.QHBoxLayout(self)
+		nav = QtWidgets.QVBoxLayout()
+		nav.addWidget(label("发片工具手册", "section"))
+		self.search = QtWidgets.QLineEdit()
+		self.search.setPlaceholderText("搜索功能或快捷键")
+		self.search.setClearButtonEnabled(True)
+		nav.addWidget(self.search)
+		self.toc = QtWidgets.QListWidget()
+		self.toc.setFixedWidth(201)
+		self.toc.setStyleSheet("QListWidget::item {padding: 8px 4px;}")
+		nav.addWidget(self.toc)
+		nav.addWidget(label("点图片查看原尺寸", "hint"))
+		outer.addLayout(nav)
+		self.reader = QtWidgets.QTextBrowser()
+		self.reader.setOpenLinks(False)
+		self.reader.setStyleSheet("QTextBrowser {background:#20242b; border:0; font-size:14px; selection-background-color:#277465;}")
+		self.reader.document().setDocumentMargin(14)
+		self.reader.document().setBaseUrl(QtCore.QUrl.fromLocalFile(str(self.folder) + "/"))
+		self.reader.anchorClicked.connect(self._open_picture)
+		outer.addWidget(self.reader,1)
+		self.toc.currentItemChanged.connect(self._read)
+		self.search.textChanged.connect(self._filter)
+		self._filter("")
+
+	def _open_picture(self, url):
+		if url.isLocalFile():
+			path = Path(url.toLocalFile()).resolve()
+			if path.parent == self.folder / "haircard" and path.suffix == ".png":
+				QtGui.QDesktopServices.openUrl(url)
+
+	def _filter(self, text):
+		self.toc.clear()
+		for key,(title,source) in self.chapters.items():
+			if text.strip().casefold() in source.casefold():
+				item = QtWidgets.QListWidgetItem(title)
+				item.setData(Qt.UserRole,key)
+				self.toc.addItem(item)
+		if self.toc.count():
+			self.toc.setCurrentRow(0)
+		else:
+			self.reader.setPlainText("未找到匹配内容。试试「补片」「封口」或「UV」。")
+
+	def _read(self, item, previous=None):
+		if item is None:
+			return
+		import re
+		source = self.chapters[item.data(Qt.UserRole)][1]
+		# 图片与飞书版共用一套资源，窄窗口下缩小到正文宽度。
+		def picture(match):
+			title, path = match.groups()
+			return "[![" + title + "](" + path + ")](" + path + ")\n\n*" + title + "*"
+		source = re.sub(r"!\[([^\]]+)\]\((haircard/[a-z-]+\.png)\)", picture, source)
+		if hasattr(self.reader, "setMarkdown"):
+			self.reader.setMarkdown(source)
+			block = self.reader.document().begin()
+			while block.isValid():
+				fmt = block.blockFormat()
+				if fmt.headingLevel():
+					fmt.setTopMargin(12 if block.blockNumber() else 0)
+					fmt.setBottomMargin(8)
+				else:
+					fmt.setBottomMargin(6)
+				QtGui.QTextCursor(block).setBlockFormat(fmt)
+				block = block.next()
+		else:
+			self.reader.setPlainText(source)
+		self._fit_images()
+		key = self.search.text().strip()
+		if key:
+			self.reader.find(key)
+		else:
+			self.reader.verticalScrollBar().setValue(0)
+
+	def _fit_images(self):
+		doc = self.reader.document()
+		block = doc.begin()
+		edits = []
+		while block.isValid():
+			it = block.begin()
+			while not it.atEnd():
+				fragment = it.fragment()
+				fmt = fragment.charFormat()
+				if fmt.isImageFormat():
+					image = fmt.toImageFormat()
+					url = doc.baseUrl().resolved(QtCore.QUrl(image.name()))
+					size = QtGui.QImageReader(url.toLocalFile()).size()
+					if size.isValid():
+						width = min(size.width(),max(180,self.reader.viewport().width()-44))
+						image.setWidth(width)
+						image.setHeight(width * size.height() / size.width())
+						image.setAnchor(True)
+						image.setAnchorHref(url.toString())
+						edits.append((fragment.position(),image))
+				it += 1
+			block = block.next()
+		cursor = QtGui.QTextCursor(doc)
+		for position,fmt in edits:
+			cursor.setPosition(position)
+			cursor.movePosition(QtGui.QTextCursor.NextCharacter, QtGui.QTextCursor.KeepAnchor)
+			cursor.setCharFormat(fmt)
+
+	def resizeEvent(self,event):
+		super().resizeEvent(event)
+		self._fit_images()
+
+	def open_chapter(self, key):
+		self.search.clear()
+		for row in range(self.toc.count()):
+			if self.toc.item(row).data(Qt.UserRole) == key:
+				self.toc.setCurrentRow(row)
+				break
+		self.show()
+		self._fit_images()
+		self.reader.verticalScrollBar().setValue(0)
+		self.raise_()
+		self.activateWindow()

@@ -752,6 +752,21 @@ def sample_proxy_normals_for_mesh(mesh_name, proxy_mesh=None, scalp_mesh=None):
 # 3. OpenMaya 2.0 高性能发片构建与非破坏性 Layer 管理
 # ---------------------------------------------------------------------------
 
+def _set_flat_faces(fn, face_ids):
+	"""使用面角法线，让封口和硬侧壁不参与正面的平滑。"""
+	if not face_ids:
+		return
+	faces, vertices, normals = [], [], []
+	for face in face_ids:
+		ids = list(fn.getPolygonVertices(face))
+		faces.extend([face] * len(ids))
+		vertices.extend(ids)
+		normals.extend([fn.getPolygonNormal(face, om2.MSpace.kWorld)] * len(ids))
+	fn.setFaceVertexNormals(om2.MVectorArray(normals), om2.MIntArray(faces),
+							om2.MIntArray(vertices), om2.MSpace.kWorld)
+	fn.lockFaceVertexNormals(om2.MIntArray(faces), om2.MIntArray(vertices))
+
+
 def create_or_replace_card_mesh(
 	card_data,
 	mesh_name,
@@ -804,7 +819,8 @@ def create_or_replace_card_mesh(
 		u0 = om2.MFloatArray([float(x) for x in card_data.uv0[:, 0]])
 		v0 = om2.MFloatArray([float(x) for x in card_data.uv0[:, 1]])
 		fn_mesh.setUVs(u0, v0, uv0_name)
-		fn_mesh.assignUVs(m_counts, m_connects, uv0_name)
+		uv_ids = m_connects if card_data.uv0_connects is None else om2.MIntArray(card_data.uv0_connects.tolist())
+		fn_mesh.assignUVs(m_counts, uv_ids, uv0_name)
 
 		# UV1 (rootUV)
 		if uv1_name not in list(fn_mesh.getUVSetNames() or []):
@@ -839,6 +855,7 @@ def create_or_replace_card_mesh(
 		if lock_normals:
 			fn_mesh.lockVertexNormals(v_indices)
 		fn_mesh.setVertexNormals(m_normals, v_indices, om2.MSpace.kWorld)
+		_set_flat_faces(fn_mesh, card_data.hard_faces)
 
 		fn_mesh.updateSurface()
 
@@ -850,6 +867,17 @@ def create_or_replace_card_mesh(
 			"card_length_segments": card_data.card_length_segments,
 			"stats": card_data.stats,
 		}
+		if card_data.hard_faces:
+			# 硬侧壁可能有数十万面，仅保存连续面范围。
+			spans = []
+			for face in sorted(card_data.hard_faces):
+				if spans and spans[-1][1] == face:
+					spans[-1][1] += 1
+				else:
+					spans.append([face, face+1])
+			meta["hard_face_ranges"] = spans
+		if card_data.card_uv_ranges:
+			meta["card_uv_ranges"] = card_data.card_uv_ranges
 		if guide_ids:
 			meta["guide_ids"] = guide_ids
 		_set_json_attr(transform_path, CARD_META_ATTR, meta)
@@ -1216,6 +1244,7 @@ def _copy_open_guide(shape, parent, name, scalp_fn):
 	override = _get_json_attr(source, CARD_OVERRIDE_ATTR)
 	if override:
 		set_curve_card_override(guide, override)
+	return (cmds.ls(guide, long=True) or [guide])[0]
 
 
 def _mesh_guides(shapes, cfg, uv_slots, scalp_mesh):
@@ -1575,6 +1604,9 @@ def apply_proxy_normal_transfer(target_meshes, proxy_mesh=None, scalp_mesh=None,
 		if lock_normals:
 			fn_mesh.lockVertexNormals(v_indices)
 		fn_mesh.setVertexNormals(m_vec, v_indices, om2.MSpace.kWorld)
+		meta = _get_card_meta(mesh) or {}
+		if meta.get("hard_face_ranges") and fn_mesh.numPolygons == meta["stats"]["faces"]:
+			_set_flat_faces(fn_mesh,[i for a,b in meta["hard_face_ranges"] for i in range(a,b)])
 		fn_mesh.updateSurface()
 
 
@@ -1598,23 +1630,22 @@ def refresh_vertex_colors(mesh_name, layer_config, color_set_name="colorSet1", u
 	rng = np.random.default_rng(int(layer_config.seed))
 
 	if meta and meta.get("card_vertex_ranges") and not meta.get("preserve_mesh"):
-		cols = 2 if layer_config.profile in ("flat", "cross") else (3 if layer_config.profile == "v_arc" else 4)
-		rows = max(2, int(layer_config.length_segments) + 1)
-		for v_start, v_end in meta["card_vertex_ranges"]:
-			card_rand = float(rng.random())
-			cnt = v_end - v_start
-			for local_i in range(cnt):
-				r_idx = (local_i // cols) % rows
-				c_idx = local_i % cols
-				t_len = float(r_idx) / float(max(1, rows - 1))
-				u_frac = float(c_idx) / float(max(1, cols - 1))
-				vid = v_start + local_i
-				if vid >= n_verts:
-					break
-				v_colors[vid, 0] = core._resolve_channel_value(sem_r, t_len, u_frac, card_rand, layer_config.layer_depth)
-				v_colors[vid, 1] = core._resolve_channel_value(sem_g, t_len, u_frac, card_rand, layer_config.layer_depth)
-				v_colors[vid, 2] = core._resolve_channel_value(sem_b, t_len, u_frac, card_rand, layer_config.layer_depth)
-				v_colors[vid, 3] = core._resolve_channel_value(sem_a, t_len, u_frac, card_rand, layer_config.layer_depth)
+		layout = list(core.section_layout(layer_config))
+		by_rows = {}
+		segments = meta.get("card_length_segments") or []
+		for i, (start, end) in enumerate(meta["card_vertex_ranges"]):
+			rows = (segments[i] if i < len(segments) else layer_config.length_segments) + 1
+			if rows not in by_rows:
+				by_rows[rows] = list(core.section_indices(layout, rows))
+			sections = by_rows[rows]
+			if end > n_verts or end - start != sum(len(grid) for _, grid in sections):
+				raise ValueError("截面与已建网格不一致，请先重建当前层。")
+			card_rand = np.array([rng.random()])
+			for u, grid in sections:
+				stop = start + len(grid)
+				colors = core._color_grid(layer_config, np.linspace(0., 1., rows), u, card_rand)
+				v_colors[start:stop] = colors.reshape(-1, 4)[grid]
+				start = stop
 	else:
 		# 外部接管或任意拓扑发片：基于 UV0 逐 Shell 重算 t_len / u_frac
 		uv0_per_vert, _ = _read_mesh_uv0_per_vertex(fn_mesh, uv0_name=uv0_name)
@@ -1665,6 +1696,8 @@ def assign_preview_shader(target_meshes, texture_path="", alpha_path="", use_emb
 		file_node = "ZionHairCard_ColorTex"
 		if not cmds.objExists(file_node):
 			file_node = cmds.shadingNode("file", asTexture=True, isColorManaged=True, name=file_node)
+		tiled = core.udim_path(texture_path, "<UDIM>") != texture_path
+		cmds.setAttr(f"{file_node}.uvTilingMode", 3 if tiled else 0)
 		cmds.setAttr(f"{file_node}.fileTextureName", texture_path, type="string")
 		if not cmds.isConnected(f"{file_node}.outColor", f"{shader_name}.baseColor"):
 			cmds.connectAttr(f"{file_node}.outColor", f"{shader_name}.baseColor", force=True)
@@ -1807,8 +1840,9 @@ def select_source_curves_from_selection(show_curves_group=True):
 
 
 def select_card_roots_or_tips(target_meshes, mode="roots", uv0_name="map1", root_at_top_maya=True):
-	"""利用 UV0 坐标一键选中所有发片（含外部接管发片）的发根顶点或发梢顶点（借鉴 HairGrabber）。"""
+	"""程序发片按实际截面选根梢。外部保真网格沿用 UV0 极值。"""
 	picked_verts = []
+	by_shape = {_get_mesh_fn(layer["mesh"])[1].fullPathName(): layer for layer in list_scene_layers() if layer["mesh"]}
 	for mesh in target_meshes or []:
 		if not cmds.objExists(mesh):
 			continue
@@ -1816,6 +1850,22 @@ def select_card_roots_or_tips(target_meshes, mode="roots", uv0_name="map1", root
 		if uv0_name not in list(fn_mesh.getUVSetNames() or []):
 			continue
 		meta = _get_card_meta(mesh)
+		# 多壳、旋转槽和反向 UV 的根梢不能通过整卡 V 极值判定。
+		if meta and not meta.get("preserve_mesh") and meta.get("card_length_segments"):
+			layer = by_shape.get(dag.fullPathName())
+			if layer:
+				layout = list(core.section_layout(layer["config"]))
+				patterns = {}
+				for (start, end), seg in zip(meta["card_vertex_ranges"], meta["card_length_segments"]):
+					if seg not in patterns:
+						rows = [grid // len(u) for u, grid in core.section_indices(layout, seg+1)]
+						flat = np.concatenate(rows)
+						patterns[seg] = len(flat), np.flatnonzero(flat == (0 if mode == "roots" else seg))
+					size, picked = patterns[seg]
+					if size != end-start:
+						raise ValueError("请先重建与截面不一致的发片层。")
+					picked_verts.extend(f"{dag.partialPathName()}.vtx[{v}]" for v in start + picked)
+				continue
 		v_groups = _iter_card_vertex_groups(meta, fn_mesh.numVertices)
 
 		uv0_per_vert, has_uv0 = _read_mesh_uv0_per_vertex(fn_mesh, uv0_name=uv0_name)
@@ -2068,6 +2118,8 @@ def generate_lod_meshes(
 			continue
 
 		per_lod_meshes = []
+		hard_faces = []
+		face_offset = 0
 		for cfg in lod_configs:
 			src_layer = next((l for l in layers if l["config"].name == cfg.name), None)
 			if not src_layer:
@@ -2078,18 +2130,23 @@ def generate_lod_meshes(
 				dup = cmds.parent(dup, lod_root)[0]
 				dup = (cmds.ls(dup, long=True) or [dup])[0]
 				per_lod_meshes.append(dup)
+				face_offset += int(cmds.polyEvaluate(dup, face=True))
 				continue
 
 			crv_grp = _get_layer_curves_group(src_layer["group"])
 			if not crv_grp:
 				continue
 			guides = ordered_layer_guides(crv_grp, src_layer["mesh"])
+			if not guides:
+				continue
 			strands = _sample_layer_guides(guides, max(16, cfg.length_segments * 3))
 			adj, sn, ruv, vuv = sample_scalp_for_strands(scalp_mesh, strands, uv1_mode=cfg.uv1_mode, root_embed_cm=cfg.root_embed_cm)
 			cdata = core.build_cards_mesh_data(adj, cfg, uv_slots or [], scalp_normals_per_strand=sn, root_uvs_per_strand=ruv, vertex_scalp_uvs_per_strand=vuv, project_root=_root_projector(scalp_mesh, cfg))
 			m_path = create_or_replace_card_mesh(cdata, f"__tmp_{lod_name}_{cfg.name}", parent=lod_root, lock_normals=True)
 			if m_path:
 				per_lod_meshes.append(m_path)
+				hard_faces.extend(face_offset+face for face in cdata.hard_faces)
+				face_offset += cdata.stats["faces"]
 
 		if not per_lod_meshes:
 			continue
@@ -2115,6 +2172,8 @@ def generate_lod_meshes(
 			fn_c, _ = _get_mesh_fn(combined)
 			fn_c.lockVertexNormals(om2.MIntArray(list(range(fn_c.numVertices))))
 
+		if hard_faces:
+			_set_flat_faces(_get_mesh_fn(combined)[0],hard_faces)
 		tris = int(cmds.polyEvaluate(combined, triangle=True) or 0)
 		results[lod_name] = {"mesh": combined, "triangles": tris}
 
@@ -2493,7 +2552,7 @@ def resolve_selected_cards_and_curves(nodes=None, root_group=ROOT_GROUP_NAME):
 	return out
 
 
-def _sample_layer_guides(curves, sample_points):
+def _sample_layer_guides(curves, sample_points, preview=None):
 	"""原生图层每条引导线对应一张卡。遇到无效曲线整批取消，不能错移卡号。"""
 	count = max(2, int(sample_points))
 	strands = []
@@ -2517,11 +2576,22 @@ def _sample_layer_guides(curves, sample_points):
 			else:
 				return []
 			curve = om2.MFnNurbsCurve(dag)
+			space = om2.MSpace.kWorld
+			if preview and path in preview:
+				values, override = preview[path]
+				owner = om2.MFnNurbsCurveData().create()
+				curve = om2.MFnNurbsCurve(om2.MFnNurbsCurve().copy(dag.node(), owner))
+				cvs = curve.cvPositions()
+				for i, xyz in enumerate(values / om2.MDistance.internalToUI(1.)):
+					cvs[i] = om2.MPoint(*xyz, cvs[i].w)
+				curve.setCVPositions(cvs)
+				curve.updateCurve()
+				space = om2.MSpace.kObject
 			lo, hi = curve.knotDomain
 			step = (hi - lo) / (count - 1)
 			get_point = curve.getPointAtParam
-			points = [get_point(lo + i * step, om2.MSpace.kWorld) for i in range(count - 1)]
-			points.append(get_point(hi, om2.MSpace.kWorld))
+			points = [get_point(lo + i * step, space) for i in range(count - 1)]
+			points.append(get_point(hi, space))
 			xyz = np.asarray([(p.x, p.y, p.z) for p in points], dtype=np.float64)
 			source = {}
 			if transform.hasAttribute("zionStrandData"):
@@ -2575,9 +2645,9 @@ def _set_card_normals(fn, dag, vids, normals, identity):
 		fn.setVertexNormals(om2.MVectorArray(normals.tolist()), indices, om2.MSpace.kWorld)
 
 
-def _set_card_uvs(fn, uv_set, vids, values):
+def _set_card_uvs(fn, uv_set, vids, values, expected=None):
 	u, v = fn.getUVs(uv_set)
-	if len(u) != fn.numVertices:
+	if len(u) != (fn.numVertices if expected is None else expected):
 		return
 	changed = False
 	for idx, (x, y) in zip(vids, values.astype(np.float32, copy=False).tolist()):
@@ -2611,6 +2681,7 @@ def update_cards_inplace(
 	uv_only=False,
 	layer_record=None,
 	guides=None,
+	preview=None,
 ):
 	"""按原始卡号批量求值，保持原分段及 Maya 网格拓扑。可复用场景服务的图层和引导线索引。"""
 	indices = sorted(set(int(i) for i in card_indices)) if card_indices is not None else []
@@ -2650,7 +2721,7 @@ def update_cards_inplace(
 				break
 			paths.append(child.fullPathName())
 
-	strands = _sample_layer_guides(paths, max(16, layer_config.length_segments * 3))
+	strands = _sample_layer_guides(paths, max(16, layer_config.length_segments * 3), preview)
 	if len(strands) != len(indices):
 		return 0
 	adjusted, sn, roots, vertex_uvs = sample_scalp_for_strands(
@@ -2674,6 +2745,17 @@ def update_cards_inplace(
 		vids.extend(range(first, last))
 
 	sets = fn.getUVSetNames()
+	uv_ranges = meta.get("card_uv_ranges") or []
+	uv_ids = vids
+	if update_uv0 and uv0_name in sets and (uv_ranges or batch.card_uv_ranges):
+		if len(uv_ranges) != len(ranges) or not batch.card_uv_ranges:
+			return 0
+		uv_ids = []
+		for i, (a, b) in zip(indices, batch.card_uv_ranges):
+			first, last = uv_ranges[i]
+			if last-first != b-a:
+				return 0
+			uv_ids.extend(range(first, last))
 	if not uv_only:
 		normals = batch.normals
 		weight = max(0.0, min(1.0, float(proxy_normal_blend)))
@@ -2694,15 +2776,22 @@ def update_cards_inplace(
 			points[i] = om2.MPoint(*point)
 		fn.setPoints(points, space)
 		_set_card_normals(fn, dag, vids, normals, identity)
+		if batch.hard_faces:
+			starts = np.asarray([a for a, b in batch.card_face_ranges])
+			targets = np.asarray([meta["card_face_ranges"][i][0] for i in indices])
+			owners = np.searchsorted(starts, batch.hard_faces, side="right") - 1
+			_set_flat_faces(fn, (targets[owners] - starts[owners] + batch.hard_faces).tolist())
 		if layer_record is not None:
 			sync.record_mesh_write(layer_name, perf_counter() - write_start)
 		if scalp_mesh and "rootUV" in sets:
 			_set_card_uvs(fn, "rootUV", vids, batch.uv1)
 
 	if update_uv0 and uv0_name in sets:
-		_set_card_uvs(fn, uv0_name, vids, batch.uv0)
+		_set_card_uvs(fn, uv0_name, uv_ids, batch.uv0, uv_ranges[-1][1] if uv_ranges else None)
 	fn.updateSurface()
 
+	if preview is not None:
+		return len(indices)
 	previous = meta.get("card_slot_indices") or []
 	if any(i >= len(previous) or previous[i] != slot for i, slot in zip(indices, batch.card_slot_indices)):
 		slots = list(previous) + [0] * (len(ranges) - len(previous))
@@ -2854,6 +2943,7 @@ def fill_cards_between_selected_curves(
 	guide_curves=None,
 	replace_curves=None,
 	root_group=ROOT_GROUP_NAME,
+	collision_meshes=None,
 ):
 	"""
 	在选中的 2 条及以上引导线之间生成插值曲线与发片（支持链式 Fill / 空间体积 Fill Plus 与头皮防穿插外推）。
@@ -2893,6 +2983,19 @@ def fill_cards_between_selected_curves(
 	if not filled_strands:
 		raise RuntimeError("无法在所选曲线间生成有效插值曲线。")
 
+	# 完成碰撞计算后再替换预览。无效碰撞体不会提前删除上一版。
+	if collide_scalp:
+		colliders = list(dict.fromkeys(([scalp_mesh] if scalp_mesh else []) + list(collision_meshes or [])))
+		for collider in colliders:
+			if not cmds.objExists(collider):
+				raise RuntimeError("补片碰撞体已失效，请重新拾取。")
+		for st in filled_strands:
+			for _ in range(3 if len(colliders) > 1 else 1):
+				old = st.points
+				for collider in colliders:
+					st.points = _apply_scalp_collision_to_points(st.points, collider, offset_cm=collide_offset_cm)
+				if not colliders or np.max(np.abs(old-st.points)) < 1.e-6:
+					break
 	cmds.undoInfo(openChunk=True)
 	try:
 		for old_c in (replace_curves or []):
@@ -2902,10 +3005,7 @@ def fill_cards_between_selected_curves(
 		created_curves = []
 		existing_count = len(cmds.listRelatives(curves_grp, children=True) or [])
 		for idx, st in enumerate(filled_strands):
-			pts = st.points
-			if collide_scalp and scalp_mesh and cmds.objExists(scalp_mesh):
-				pts = _apply_scalp_collision_to_points(pts, scalp_mesh, offset_cm=collide_offset_cm, pin_root=False)
-			pt_list = [(float(p[0]), float(p[1]), float(p[2])) for p in pts]
+			pt_list = (st.points * om2.MDistance.internalToUI(1.)).tolist()
 			deg = 3 if len(pt_list) >= 4 else 1
 			crv = cmds.curve(d=deg, p=pt_list, name=f"{layer_name}_fill_crv_{existing_count + idx:04d}")
 			crv = cmds.parent(crv, curves_grp)[0]
@@ -2934,52 +3034,58 @@ def fill_cards_between_selected_curves(
 		cmds.undoInfo(closeChunk=True)
 
 
+def layer_bindings(layer):
+	group = layer["group"]
+	return dict(scalp_mesh=_resolve_message_link(group, MSG_ATTR_SCALP),
+				proxy_mesh=_resolve_message_link(group, MSG_ATTR_PROXY),
+				proxy_normal_blend=float(_get_json_attr(group, "zionProxyBlend") or 0.))
+
+
 def mirror_selected_curves_in_layer(
 	uv_slots,
 	scalp_mesh=None,
 	proxy_mesh=None,
-	proxy_normal_blend=0.85,
+	proxy_normal_blend=None,
 	nodes=None,
 	root_group=ROOT_GROUP_NAME,
+	axis="X", plane=0.,
 ):
-	"""将当前选中的发片源曲线沿世界 X=0 镜像复制到同图层（自动翻转扭转符号），并重建发片。"""
+	"""复制当前形态，保留 CV、次数及节点矢量，在世界坐标中镜像。"""
 	resolved = resolve_selected_cards_and_curves(nodes=nodes, root_group=root_group)
 	if not resolved:
 		raise RuntimeError("请先选中发片源曲线或发片面再执行镜像。")
 
+	if any(b["layer"]["preserve_mesh"] for b in resolved):
+		raise RuntimeError("保真层不能镜像重建，请先生成可编辑发片。")
+	if axis not in ("X", "Y", "Z") or not np.isfinite(plane):
+		raise ValueError("镜像平面无效。")
 	created_all = []
-	cmds.undoInfo(openChunk=True)
+	cmds.undoInfo(openChunk=True, chunkName="ZionMirrorCards")
 	try:
 		for batch in resolved:
-			cfg = batch["layer"]["config"]
-			curves_grp = batch["curves_grp"]
-			strands = extract_strands_from_nurbs_curves(batch["curves"], sample_points=12)
-			base_idx = len(batch["all_curves"])
-			for idx, st in enumerate(strands):
-				m_pts, m_ov = core.mirror_curve_points_x(st.points, st.overrides)
-				pt_list = [(float(p[0]), float(p[1]), float(p[2])) for p in m_pts]
-				deg = 3 if len(pt_list) >= 4 else 1
-				crv = cmds.curve(d=deg, p=pt_list, name=f"{cfg.name}_mirror_crv_{base_idx + idx:04d}")
-				crv = cmds.parent(crv, curves_grp)[0]
-				crv = (cmds.ls(crv, long=True) or [crv])[0]
-				if m_ov is not None:
-					set_curve_card_override(crv, m_ov)
-				created_all.append(crv)
-
-			build_or_rebuild_layer(
-				cfg,
-				uv_slots,
-				strands=None,
-				scalp_mesh=scalp_mesh,
-				proxy_mesh=proxy_mesh,
-				proxy_normal_blend=proxy_normal_blend,
-				root_group=root_group,
-			)
+			layer = batch["layer"]
+			cfg = layer["config"]
+			for index, source in zip(batch["card_indices"], batch["curves"]):
+				shape, = cmds.listRelatives(source, shapes=True, fullPath=True, noIntermediate=True, type="nurbsCurve")
+				guide = _copy_open_guide(shape, batch["curves_grp"], cfg.name + "_mirror_crv_#", None)
+				pts = np.asarray(cmds.xform(guide+".cv[*]", q=True, ws=True, t=True)).reshape(-1, 3)
+				positions, ov = core.mirror_curve_points(pts, get_curve_card_override(source), axis, plane)
+				for i, pos in enumerate(positions):
+					cmds.xform(f"{guide}.cv[{i}]", ws=True, t=pos.tolist())
+				if ov["random_index"] is None:
+					ov["random_index"] = index
+				set_curve_card_override(guide, ov)
+				created_all.append(guide)
+			options = layer_bindings(layer)
+			if len(resolved) == 1:
+				for key, val in (("scalp_mesh", scalp_mesh), ("proxy_mesh", proxy_mesh), ("proxy_normal_blend", proxy_normal_blend)):
+					if val is not None:
+						options[key] = val
+			build_or_rebuild_layer(cfg, uv_slots, root_group=root_group, **options)
+		if created_all:
+			cmds.select(created_all, replace=True)
 	finally:
 		cmds.undoInfo(closeChunk=True)
-
-	if created_all:
-		cmds.select(created_all, replace=True)
 	return created_all
 
 

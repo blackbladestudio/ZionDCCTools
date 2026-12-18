@@ -113,6 +113,25 @@ class TestBrush(unittest.TestCase):
 		self.index.clear()
 		self.assertFalse(self.index.callbacks)
 
+	def test_cut_between_cvs_once_and_undo(self):
+		ctx = self.ctx
+		ctx.configure_ctx_session(sculpt_mode="trim", freeze_tip_count=0, radius_px=15)
+		stroke = ctx.ZionHCSculptContext()
+		before = self.edit._points(self.guides[1])
+		with patch.object(ctx, "_active_view", return_value=self.screen):
+			stroke.doPress(SimpleNamespace(position=(100,150)))
+			try:
+				stroke.doDrag(SimpleNamespace(position=(100,75)))
+			finally:
+				stroke.doRelease(SimpleNamespace(position=(100,75)))
+		after = self.edit._points(self.guides[1])
+		np.testing.assert_allclose(after[0],before[0])
+		self.assertAlmostEqual(after[-1,1],1.5)
+		self.assertEqual(len(after),len(before))
+		self.assertAlmostEqual(self.edit._points(self.guides[2])[-1,1],3.)
+		self.cmds.undo()
+		np.testing.assert_allclose(self.edit._points(self.guides[1]),before)
+
 	def test_reorder_and_select_stroke(self):
 		ctx = self.ctx
 		self.query()

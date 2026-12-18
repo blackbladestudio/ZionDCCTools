@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 """Zion 发片的引导线编辑、成组控制与独立网格输出。"""
 from contextlib import contextmanager
+from uuid import uuid4
 
 import maya.api.OpenMaya as om
 import maya.cmds as cmds
@@ -38,6 +39,50 @@ def _set_points(curve, points):
 
 def _controller(curve):
 	return scene._resolve_message_link(curve, "zionBundleDriver")
+
+
+def _random_values(guide, ov, rng, length, jitter, angles, arch, pin_tip, width, twist):
+	pts = _points(guide)
+	original_tip = pts[-1].copy()
+	pts[1:] = pts[0] + (pts[1:] - pts[0]) * (1. + rng.uniform(-length,length))
+	pts[1:] += rng.uniform(-jitter,jitter,pts[1:].shape)
+	if angles.any():
+		euler = om.MEulerRotation(*rng.uniform(-angles,angles))
+		matrix = np.asarray(list(euler.asMatrix())).reshape(4,4)[:3,:3]
+		pts[1:] = (pts[1:] - pts[0]) @ matrix + pts[0]
+	if arch:
+		ov["arch_scale"] *= 1. + rng.uniform(-arch,arch)
+	if pin_tip:
+		pts[-1] = original_tip
+	ov["width_scale"] *= 1. + rng.uniform(-width,width)
+	ov["twist_offset_deg"] += rng.uniform(-twist,twist)
+	return pts, core.normalize_card_override(ov)
+
+
+def preview_random(batches, slots, seed, width, twist, jitter, length, pin_tip, rotation, arch, restore=False):
+	"""通过内存曲线重算选区网格，不写引导线、单卡属性和撤销队列。"""
+	rng = np.random.default_rng(seed)
+	angles = np.radians(rotation)
+	for batch in batches:
+		layer = batch["layer"]
+		cfg = layer["config"]
+		changes, dirty = {}, []
+		for index,guide in zip(batch["card_indices"],batch["curves"]):
+			ov = scene.get_curve_card_override(guide)
+			if ov["frozen"]:
+				continue
+			if _controller(guide):
+				raise RuntimeError("请先解包受控引导线。")
+			dirty.append(index)
+			if not restore:
+				changes[guide] = _random_values(guide,ov,rng,length,jitter,angles,arch,pin_tip,width,twist)
+		if dirty:
+			updated = scene.update_cards_inplace(cfg.name,dirty,cfg,slots,layer_record=layer,
+				guides=batch["all_curves"],preview=changes,**scene.layer_bindings(layer))
+			if updated != len(dirty):
+				raise RuntimeError("无法局部预览，请检查引导线和网格是否一致。")
+	if not cmds.about(batch=True):
+		cmds.refresh(force=True)
 
 
 def edit_guides(action, slots, nodes=None, count=6, offset=0., seed=1, width=0., twist=0.,
@@ -82,29 +127,17 @@ def edit_guides(action, slots, nodes=None, count=6, offset=0., seed=1, width=0.,
 						continue
 					cmds.reverseCurve(guide, ch=False, rpo=True)
 				elif action == "random":
-					pts = _points(guide)
-					original_tip = pts[-1].copy()
-					pts[1:] = pts[0] + (pts[1:] - pts[0]) * (1. + rng.uniform(-length, length))
-					pts[1:] += rng.uniform(-jitter, jitter, pts[1:].shape)
-					if angles.any():
-						euler = om.MEulerRotation(*rng.uniform(-angles, angles))
-						matrix = np.asarray(list(euler.asMatrix())).reshape(4, 4)[:3, :3]
-						pts[1:] = (pts[1:] - pts[0]) @ matrix + pts[0]
-					if arch:
-						ov["arch_scale"] *= 1. + rng.uniform(-arch, arch)
-					if pin_tip:
-						pts[-1] = original_tip
+					pts, ov = _random_values(guide,ov,rng,length,jitter,angles,arch,pin_tip,width,twist)
 					_set_points(guide, pts)
-					ov["width_scale"] *= 1. + rng.uniform(-width, width)
-					ov["twist_offset_deg"] += rng.uniform(-twist, twist)
 				scene.set_curve_card_override(guide, ov)
 				changed.append(guide)
 				dirty.append(idx)
+			options = scene.layer_bindings(batch["layer"]) if action == "random" and not build else build
 			if changed and action == "random" and not cfg.dynamic_divisions:
 				scene.update_cards_inplace(cfg.name, dirty, cfg, slots, layer_record=batch["layer"],
-					guides=batch["all_curves"], **build)
+					guides=batch["all_curves"], **options)
 			elif changed and action in ("duplicate", "rebuild", "reverse", "random"):
-				scene.build_or_rebuild_layer(cfg, slots, **build)
+				scene.build_or_rebuild_layer(cfg, slots, **options)
 			done.extend(changed)
 	if done:
 		cmds.select(done, replace=True)
@@ -128,6 +161,149 @@ def select_guides(mode, nodes=None, count=1, percent=50, seed=1):
 	else:
 		cmds.select(clear=True)
 	return items
+
+
+def select_card_parts(part, nodes=None):
+	"""选中精确卡面，或一次选择这些卡所在的图层组。"""
+	batches = _guides(nodes)
+	items = []
+	for batch in batches:
+		layer = batch["layer"]
+		if part == "groups":
+			items.append(layer["group"])
+			continue
+		mesh = layer["mesh"]
+		ranges = (scene._get_card_meta(mesh) or {}).get("card_face_ranges") or []
+		if len(ranges) != len(batch["all_curves"]):
+			raise RuntimeError("卡号与网格不一致，请先重建图层。")
+		for index in batch["card_indices"]:
+			first, end = ranges[index]
+			items.append(f"{mesh}.f[{first}:{end-1}]")
+	cmds.select(items, replace=True)
+	return items
+
+
+def scale_guides(slots, factor, pivot="root", center=(0., 0., 0.), nodes=None):
+	"""等比缩放引导线、宽度和拱高。锁根卡始终绕自身发根缩放。"""
+	if not np.isfinite(factor) or factor <= 0 or pivot not in ("root", "bounds", "custom"):
+		raise ValueError("请检查缩放比例与枢轴模式。")
+	batches = _guides(nodes)
+	records = []
+	for batch in batches:
+		for guide in batch["curves"]:
+			ov = scene.get_curve_card_override(guide)
+			if ov["frozen"]:
+				continue
+			if _controller(guide):
+				raise RuntimeError("请先解包受控引导线，或直接缩放主控。")
+			if not .05 <= ov["width_scale"]*factor <= 5. or ov["arch_scale"]*factor > 5.:
+				raise ValueError("缩放会超过单卡宽度或拱高范围，请减小变化幅度。")
+			records.append((batch, guide, ov, _points(guide)))
+	if not records:
+		return 0
+	if pivot == "bounds":
+		all_points = np.concatenate([r[3] for r in records])
+		center = (all_points.min(axis=0) + all_points.max(axis=0)) * .5
+	center = np.asarray(center, dtype=float)
+	if center.shape != (3,) or not np.isfinite(center).all():
+		raise ValueError("请输入有效的世界空间枢轴坐标。")
+	changed = {}
+	with undo_chunk("ZionScaleCards"):
+		for batch, guide, ov, points in records:
+			origin = points[0] if pivot == "root" or ov["lock_root"] else center
+			_set_points(guide, origin + (points - origin) * factor)
+			ov["width_scale"] *= factor
+			ov["arch_scale"] *= factor
+			scene.set_curve_card_override(guide, ov)
+			changed[batch["layer"]["group"]] = batch
+		for batch in changed.values():
+			layer = batch["layer"]
+			scene.build_or_rebuild_layer(layer["config"], slots, **scene.layer_bindings(layer))
+		cmds.select([r[1] for r in records], replace=True)
+	return len(records)
+
+
+def transfer_cards(destination, slots, move=False, nodes=None, **bindings):
+	"""将选中的卡移入或复制到当前层。移动保留 UUID，复制烘焙当前曲线。"""
+	batches = _guides(nodes)
+	target = next((l for l in scene.list_scene_layers() if l["config"].name == destination.name), None)
+	if destination.source_kind != "procedural" or (target and target["preserve_mesh"]):
+		raise RuntimeError("请选择空层或可编辑目标层。")
+	if any(b["layer"]["config"].name == destination.name for b in batches):
+		raise RuntimeError("请切换到另一个目标层，选区中不能包含目标层的卡。")
+	if target:
+		parent = target["group"]
+		group = scene._get_layer_curves_group(parent)
+		if not group or parent.rsplit("|", 1)[-1] != destination.name:
+			raise RuntimeError("目标层缺少引导线组或组名已更改，请先修复。")
+		if not bindings:
+			bindings = scene.layer_bindings(target)
+	elif cmds.objExists(scene.ROOT_GROUP_NAME + "|" + destination.name):
+		raise RuntimeError("目标组重名，请换一个空层。")
+	if move:
+		if any(_controller(g) or scene.get_curve_card_override(g)["frozen"] for b in batches for g in b["curves"]):
+			raise RuntimeError("受控或冻结的卡无法移动，请先解包、解冻，或改为复制。")
+		if any(b["layer"]["group"].rsplit("|", 1)[-1] != b["layer"]["config"].name for b in batches):
+			raise RuntimeError("源层组名已更改，请先恢复组名。")
+	# 重建会替换整个网格变换节点。拒绝覆盖同名物体或删除用户挂在网格下的子物体。
+	affected = [target] if target else []
+	if move:
+		affected.extend(b["layer"] for b in batches)
+	for layer in affected:
+		mesh = layer.get("mesh")
+		expected = layer["group"] + "|" + layer["config"].name + "_Cards"
+		if mesh:
+			children = cmds.listRelatives(mesh, children=True, fullPath=True) or []
+			if (cmds.ls(mesh, long=True) != [expected] or len(children) != 1
+					or cmds.nodeType(children[0]) != "mesh"):
+				raise RuntimeError("发片网格已改名、移位或包含额外子物体，请先整理层级。")
+		elif cmds.objExists(expected):
+			raise RuntimeError("目标层已有同名物体，请先改名。")
+	if not cmds.undoInfo(q=True, state=True):
+		raise RuntimeError("请先开启 Maya 撤销，以便跨层操作失败时还原。")
+	result = []
+	label = "ZionTransferCards_" + uuid4().hex
+	try:
+		with undo_chunk(label):
+			if not target:
+				parent = cmds.group(empty=True, name=destination.name, parent=scene.ROOT_GROUP_NAME)
+				group = cmds.group(empty=True, name=destination.name + "_Curves", parent=parent)
+				scene.bind_layer_message_links(parent, curves_grp=group)
+			for batch in batches:
+				layer = batch["layer"]
+				if move:
+					# 移走中间的卡时，剩余卡仍沿用原来的随机宽度、扭转和 UV。
+					for index, g in enumerate(batch["all_curves"]):
+						ov = scene.get_curve_card_override(g)
+						if ov["random_index"] is None:
+							ov["random_index"] = index
+							scene.set_curve_card_override(g, ov)
+				for index, g in zip(batch["card_indices"], batch["curves"]):
+					if move:
+						name = cmds.parent(g, group, absolute=True)[0]
+						name = cmds.ls(name, long=True)[0]
+					else:
+						shape, = cmds.listRelatives(g, shapes=True, fullPath=True, noIntermediate=True, type="nurbsCurve")
+						name = scene._copy_open_guide(shape, group, destination.name + "_Guide#", None)
+						ov = scene.get_curve_card_override(name)
+						if ov["random_index"] is None:
+							ov["random_index"] = index
+						ov["frozen"] = False
+						scene.set_curve_card_override(name, ov)
+					result.append(name)
+				if move:
+					if len(batch["all_curves"]) == len(batch["curves"]):
+						cmds.delete(layer["mesh"])
+						sync.notify_topology(layer["config"].name)
+					else:
+						scene.build_or_rebuild_layer(layer["config"], slots, **scene.layer_bindings(layer))
+			scene.build_or_rebuild_layer(destination, slots, **bindings)
+			cmds.select(result, replace=True)
+	except Exception:
+		if cmds.undoInfo(q=True, undoName=True) == label:
+			cmds.undo()
+		raise
+	return result
 
 
 def extract_guides(nodes=None):
@@ -266,6 +442,30 @@ def _bundle_layer(members):
 		if not layer["preserve_mesh"] and groups == {scene._get_layer_curves_group(layer["group"])}:
 			return layer["config"].name
 	raise RuntimeError("主控与引导线必须来自同一个可编辑发片层。")
+
+
+def selected_fill_drivers():
+	"""主控参与时使用它自身的中心线，避免展开整束后产生多余补片。"""
+	selected = cmds.ls(selection=True,long=True) or []
+	drivers = {}
+	for item in selected:
+		if ".f[" not in item and ".vtx[" not in item:
+			guide = scene._curve_transform_path(item.split(".",1)[0])
+			if guide and _is_bundle(guide):
+				drivers[item] = guide
+	if not drivers:
+		return None
+	members = []
+	for item in selected:
+		if item in drivers:
+			members.append(drivers[item])
+		else:
+			for batch in _guides([item]):
+				members.extend(batch["curves"])
+	members = list(dict.fromkeys(members))
+	name = _bundle_layer(members)
+	full = next(l for l in scene.list_scene_layers() if l["config"].name == name)
+	return {"layer": full, "curves": members}
 
 
 def bundle_layer_name(nodes=None):
