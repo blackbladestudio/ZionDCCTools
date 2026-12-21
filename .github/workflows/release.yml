@@ -54,6 +54,8 @@ jobs:
         working-directory: Maya/ZionTools/tests
         run: |
           foreach ($suite in 'ZionCameraExportTests', 'ZionChaosClothUsdExporterTests',
+                   'ZionClothScopeTests', 'ZionClothWorkspaceTests', 'ZionClothProxyTests', 'ZionClothWeightsTests',
+                   'ZionClothMaterialsTests',
                    'ZionClearVirusTests', 'ZionToolboxIntegrationTests', 'ZionHairCardTests.TestZionHairCardCore') {
             Write-Host "Testing $suite"
             python -m unittest $suite

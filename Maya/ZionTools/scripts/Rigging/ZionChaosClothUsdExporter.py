@@ -1,14 +1,30 @@
 # -*- coding: utf-8 -*-
 ###ZSI{"name":"角色分块布料USD导出工具"}
 
+import hashlib
+import copy
 import json
+from array import array
+from itertools import groupby
+import struct
+import zlib
 import math
 import os
 import re
 import subprocess
 import sys
 import tempfile
+import uuid
 from contextlib import contextmanager
+
+if __package__:
+	from . import ZionClothMaterials as cloth_materials
+else:
+	sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+	try:
+		import ZionClothMaterials as cloth_materials
+	finally:
+		sys.path.pop(0)
 
 ZionMenuName = u"角色分块布料USD导出工具"
 ZionMenuOrder = 32
@@ -48,8 +64,10 @@ class ZionClothMaterialSubset(object):
 class ZionClothPatternSubset(object):
 	"""承载单个模拟或渲染布料区块的子集范围与显式驱动目标。"""
 
-	def __init__(self, block_name, face_indices, explicit_sim_targets=None, authored_weight_maps=None):
+	def __init__(self, block_name, face_indices, explicit_sim_targets=None, authored_weight_maps=None, physics=None, proxy_id=None):
 		self.block_name = str(block_name)
+		self.physics = physics
+		self.proxy_id = proxy_id
 		self.face_indices = sorted(set(int(i) for i in face_indices))
 		self.explicit_sim_targets = list(explicit_sim_targets) if explicit_sim_targets else []
 		self.authored_weight_maps = sorted(set(str(w) for w in authored_weight_maps)) if authored_weight_maps else []
@@ -92,6 +110,7 @@ class ZionClothMeshData(object):
 		self.patterns = list(patterns) if patterns else []
 		self.selections = list(selections) if selections else []
 		self.weight_maps = dict(weight_maps) if weight_maps else {}
+		self.missing_weight_vertices = {}
 		self.source_block_vertex_ranges = dict(source_block_vertex_ranges) if source_block_vertex_ranges else {}
 		self.sewings = {
 			str(k): [(int(pair[0]), int(pair[1])) for pair in v]
@@ -255,10 +274,56 @@ def validate_cloth_export_bundle(sim_mesh, render_mesh, scene_unit="cm", skm_bin
 		issues.append(ZionClothValidationIssue("ERROR", "EMPTY_SIM_MESH", u"模拟代理网格 (SimMesh) 为空。"))
 		return issues
 
+	seen_ids = set()
+	has_material = False
+	covered = set()
+	for pattern in sim_mesh.patterns:
+		# 名称允许改动，重导和手绘权重投射依赖 Maya 代理自身的稳定标识。
+		try:
+			identity = uuid.UUID(str(pattern.proxy_id))
+		except ValueError:
+			identity = None
+		if not identity or not identity.int:
+			issues.append(ZionClothValidationIssue("ERROR", "INVALID_PROXY_ID",
+				"代理 %s 缺少有效 Maya UUID，请重新选择代理网格。" % pattern.block_name))
+		elif identity in seen_ids:
+			issues.append(ZionClothValidationIssue("ERROR", "DUPLICATE_PROXY_ID",
+				"代理 %s 的 Maya UUID 重复，请检查实例或重复引用。" % pattern.block_name))
+		else:
+			seen_ids.add(identity)
+		if (not pattern.face_indices or any(not isinstance(face, int) or face < 0 or face >= len(sim_mesh.face_vertex_counts)
+				or face in covered for face in pattern.face_indices) or len(set(pattern.face_indices)) != len(pattern.face_indices)):
+			issues.append(ZionClothValidationIssue("ERROR", "INVALID_SIM_PATTERN",
+				"模拟版片 %s 为空、面号越界或重复占用了其他版片的面，请检查分区。" % pattern.block_name))
+			return issues
+		covered.update(pattern.face_indices)
+		if pattern.physics is None:
+			continue
+		try:
+			cloth_materials.validate(pattern.physics)
+			cloth_materials.clo_fabric(pattern.physics)
+			has_material = True
+		except (TypeError, KeyError, ValueError) as exc:
+			issues.append(ZionClothValidationIssue("ERROR", "MATERIAL_INVALID", "%s · %s" % (pattern.block_name, exc)))
+
+	if len(covered) != len(sim_mesh.face_vertex_counts):
+		issues.append(ZionClothValidationIssue("ERROR", "INCOMPLETE_SIM_PATTERNS",
+			"模拟网格有 %d 个面没有分配版片，请检查代理分区。" % (len(sim_mesh.face_vertex_counts) - len(covered))))
+		return issues
+
+	if has_material:
+		reserved = cloth_materials.MAP_PREFIX.lower()
+		names = list(sim_mesh.weight_maps) + [s.name for s in sim_mesh.selections] + [p.block_name for p in sim_mesh.patterns]
+		for name in names:
+			if _sanitize_usd_identifier(name).lower().startswith(reserved):
+				issues.append(ZionClothValidationIssue("ERROR", "MATERIAL_INVALID", "名称 %s 使用了物理材质保留前缀，请改名。" % name))
+
 	if skm_bindings is not None:
 		if render_mesh is not None or not skm_bindings:
 			issues.append(ZionClothValidationIssue("ERROR", "INVALID_SKM_BUNDLE", u"仅模拟模式需要非空面集映射，USD 不应包含渲染几何。"))
 			return issues
+		if not any(skm_bindings.values()):
+			issues.append(ZionClothValidationIssue("ERROR", "SKM_EMPTY_BINDINGS", "仅模拟模式需要至少一个驱动目标。"))
 	elif not render_mesh or not render_mesh.points or not render_mesh.face_vertex_counts:
 		issues.append(ZionClothValidationIssue("ERROR", "EMPTY_RENDER_MESH", u"渲染高模网格 (RenderMesh) 为空。"))
 		return issues
@@ -329,7 +394,8 @@ def validate_cloth_export_bundle(sim_mesh, render_mesh, scene_unit="cm", skm_bin
 		issues.append(ZionClothValidationIssue(
 			"ERROR",
 			"SIM_NON_MANIFOLD_EDGE",
-			u"SimMesh 存在 %d 条共享面数 > 2 的非流形边，会导致布料物理网格拓扑损坏。" % len(non_manifold_edges)
+			u"SimMesh 存在 %d 条共享面数 > 2 的非流形边，会导致布料物理网格拓扑损坏。" % len(non_manifold_edges),
+			components=sorted({v for edge in non_manifold_edges for v in edge})
 		))
 
 	if degenerate_faces:
@@ -389,7 +455,7 @@ def validate_cloth_export_bundle(sim_mesh, render_mesh, scene_unit="cm", skm_bin
 		face_vert_ranges.append(sim_mesh.face_vertex_indices[cursor_f:cursor_f + cnt])
 		cursor_f += cnt
 
-	pattern_face_groups = [pat.face_indices for pat in sim_mesh.patterns] if sim_mesh.patterns else [list(range(len(face_vert_ranges)))]
+	pattern_face_groups = [pat.face_indices for pat in sim_mesh.patterns]
 	unsewn_open_seam_verts = set()
 	for pat_faces in pattern_face_groups:
 		boundary_verts = set()
@@ -483,6 +549,11 @@ def validate_cloth_export_bundle(sim_mesh, render_mesh, scene_unit="cm", skm_bin
 				else:
 					seen_subsets[norm_sew_key] = sew_name
 
+		if role_label == "SimMesh":
+			for name in seen_subsets:
+				if name.startswith("zionmissing_"):
+					issues.append(ZionClothValidationIssue("ERROR", "RESERVED_WEIGHT_SELECTION",
+						"名称 %s 使用了权重缺失范围的保留前缀，请改名。" % name))
 		seen_weight_names = {}
 		for map_name in sorted(mesh_data.weight_maps.keys()):
 			norm_map = _sanitize_usd_identifier(map_name)
@@ -510,6 +581,9 @@ def validate_cloth_export_bundle(sim_mesh, render_mesh, scene_unit="cm", skm_bin
 	else:
 		pairs = [(p.block_name, p.explicit_sim_targets) for p in render_mesh.patterns]
 	for block_name, targets in pairs:
+		if targets and len(targets) > 1:
+			issues.append(ZionClothValidationIssue("ERROR", "MULTIPLE_TARGETS", "%s 只能指定一个代理，请分开绑定。" % block_name))
+			continue
 		if targets:
 			for target_name in targets:
 				if target_name not in sim_pattern_names:
@@ -529,7 +603,7 @@ def validate_cloth_export_bundle(sim_mesh, render_mesh, scene_unit="cm", skm_bin
 			issues.append(ZionClothValidationIssue(
 				"ERROR",
 				"UNPAIRED_RENDER_BLOCK",
-				u"渲染区块 '%s' 未找到同名模拟区块，也未配置 1:N 显式驱动目标。" % block_name
+				u"渲染区块 '%s' 未找到同名模拟区块，也未指定代理。" % block_name
 			))
 
 	unused_sim_patterns = sorted(sim_pattern_names - referenced_sim_patterns)
@@ -550,7 +624,7 @@ def validate_cloth_export_bundle(sim_mesh, render_mesh, scene_unit="cm", skm_bin
 				issues.append(ZionClothValidationIssue(
 					"WARNING",
 					"RENDER_DEFAULT_MATERIAL",
-					u"RenderMesh 使用了 Maya 默认材质 '%s'，建议在 DCC 中替换为正式材质名以便 UE 匹配。" % mat_sub.material_name
+					u"RenderMesh 使用了 Maya 默认材质 '%s'，建议指定正式材质。" % mat_sub.material_name
 				))
 			assigned_mat_faces.update(mat_sub.face_indices)
 		total_render_faces = len(render_mesh.face_vertex_counts)
@@ -579,14 +653,14 @@ def validate_cloth_export_bundle(sim_mesh, render_mesh, scene_unit="cm", skm_bin
 				bad_joint_verts = 0
 				for v_infs in skin_infs:
 					for j_idx, w in v_infs:
-						if j_idx < 0 or j_idx >= num_joints or float(w) < 0.0:
+						if j_idx < 0 or j_idx >= num_joints or not math.isfinite(float(w)) or float(w) < 0.0:
 							bad_joint_verts += 1
 							break
 				if bad_joint_verts:
 					issues.append(ZionClothValidationIssue(
 						"ERROR",
 						"SKIN_INVALID_JOINT_INDEX",
-						u"%s 存在 %d 个包含越界骨骼索引或负权重的蒙皮顶点。" % (role_label, bad_joint_verts)
+						u"%s 存在 %d 个包含越界骨骼索引或非法权重的蒙皮顶点。" % (role_label, bad_joint_verts)
 					))
 
 	return issues
@@ -637,11 +711,13 @@ def _build_packed_skin_primvars(mesh_data):
 		total_w = sum(w for _, w in sorted_infs)
 		if total_w > 1e-6:
 			sorted_infs = [(j_idx, w / total_w) for j_idx, w in sorted_infs]
-		else:
-			sorted_infs = [(0, 1.0)]
+		# 仅有部分点缺失时保留空影响。写入全零的定宽行，UE 将该点交给权重传递。
+		# 真正绑定第一根骨骼的点仍是 (0, 1)，不能用它表示缺失。
 		element_size = max(element_size, len(sorted_infs))
 		normalized_per_vert.append(sorted_infs)
 
+	if not any(normalized_per_vert):
+		return None
 	flat_indices = []
 	flat_weights = []
 	for infs in normalized_per_vert:
@@ -657,25 +733,46 @@ def _build_packed_skin_primvars(mesh_data):
 
 
 def apply_weight_map_aliases(mesh_data, weight_map_renames=None):
-	"""
-	按映射表原地重命名网格的权重图层与 authored_blocks（例如将旧版 SimMask 映射为 UE 模板默认的 MaxDistance）。
-	若目标名称已存在则保留原目标层不覆盖。
-	"""
+	"""合并旧权重时逐区块判断是否已有标准层，避免别的代理默认补白遮蔽真实权重。"""
 	if not mesh_data or not getattr(mesh_data, "weight_maps", None):
 		return
 	aliases = dict(STANDARD_WEIGHT_MAP_ALIASES)
-	if weight_map_renames:
-		aliases.update(weight_map_renames)
-	for src_name, dst_name in aliases.items():
-		if src_name in mesh_data.weight_maps and dst_name and dst_name not in mesh_data.weight_maps:
-			mesh_data.weight_maps[dst_name] = mesh_data.weight_maps.pop(src_name)
-			if src_name in mesh_data.weight_map_authored_blocks:
-				mesh_data.weight_map_authored_blocks[dst_name] = mesh_data.weight_map_authored_blocks.pop(src_name)
+	aliases.update(weight_map_renames or {})
+	maps = mesh_data.weight_maps
+	authored = mesh_data.weight_map_authored_blocks
+	for src, dst in aliases.items():
+		if src not in maps or not dst or src == dst:
+			continue
+		if dst not in maps:
+			maps[dst] = maps.pop(src)
+			if src in mesh_data.missing_weight_vertices:
+				mesh_data.missing_weight_vertices[dst] = mesh_data.missing_weight_vertices.pop(src)
+			if src in authored:
+				authored[dst] = authored.pop(src)
 			for pat in mesh_data.patterns:
-				if src_name in pat.authored_weight_maps:
-					pat.authored_weight_maps = sorted(
-						(set(pat.authored_weight_maps) - {src_name}) | {dst_name}
-					)
+				if src in pat.authored_weight_maps:
+					pat.authored_weight_maps = sorted((set(pat.authored_weight_maps) - {src}) | {dst})
+			continue
+
+		# 两层都存在时保留源图。按面所属的实际点索引写入，覆盖自动 UV 拆缝产生的副本。
+		missing = set(authored.get(src, ())) - set(authored.get(dst, ()))
+		if not missing or dst not in authored:
+			continue
+		offsets = [0]
+		for count in mesh_data.face_vertex_counts:
+			offsets.append(offsets[-1] + count)
+		for pat in mesh_data.patterns:
+			if pat.block_name not in missing:
+				continue
+			for face in pat.face_indices:
+				for vi in mesh_data.face_vertex_indices[offsets[face]:offsets[face + 1]]:
+					maps[dst][vi] = maps[src][vi]
+					if vi in mesh_data.missing_weight_vertices.get(src, ()):
+						mesh_data.missing_weight_vertices.setdefault(dst, set()).add(vi)
+					elif dst in mesh_data.missing_weight_vertices:
+						mesh_data.missing_weight_vertices[dst].discard(vi)
+			authored[dst].append(pat.block_name)
+			pat.authored_weight_maps = sorted(set(pat.authored_weight_maps) | {dst})
 
 
 def _write_cloth_bundle_usda_ascii(output_path, root_prim_name, sim_mesh, render_mesh, up_axis="Z", meters_per_unit=0.01, skm_bindings=None):
@@ -694,7 +791,8 @@ def _write_cloth_bundle_usda_ascii(output_path, root_prim_name, sim_mesh, render
 		'def Scope "%s" (' % root_name,
 		'    prepend apiSchemas = ["ClothRootAPI"]',
 		")",
-		"{"
+		"{",
+		'    custom token zion:clothMode = "%s"' % ("SimOnly" if skm_bindings is not None else "Standalone")
 	]
 
 	sim_skin = _build_packed_skin_primvars(sim_mesh)
@@ -761,14 +859,12 @@ def _write_cloth_bundle_usda_ascii(output_path, root_prim_name, sim_mesh, render
 		for map_name in sorted(mesh_data.weight_maps.keys()):
 			clean_map_name = _sanitize_usd_identifier(map_name)
 			weights = [_clamp01(w) for w in mesh_data.weight_maps[map_name]]
-			weights_str = ", ".join(_format_usda_float(w) for w in weights)
+			# 低刚度面料与硬质包边可能相差多个数量级，保留 float32 往返精度。
+			formatter = (lambda w: format(w, ".9g")) if map_name.startswith(cloth_materials.MAP_PREFIX) else _format_usda_float
+			weights_str = ", ".join(formatter(w) for w in weights)
 			lines.append("        float[] primvars:chaos:weightMap:%s = [%s] (" % (clean_map_name, weights_str))
 			lines.append('            interpolation = "vertex"')
 			lines.append("        )")
-			if map_name in mesh_data.weight_map_authored_blocks:
-				authored_tokens = [_sanitize_usd_identifier(b) for b in mesh_data.weight_map_authored_blocks[map_name]]
-				tokens_str = ", ".join('"%s"' % tok for tok in authored_tokens)
-				lines.append("        uniform token[] chaos:weightMapAuthoredBlocks:%s = [%s]" % (clean_map_name, tokens_str))
 
 		if skin_pack is not None:
 			s_joints, s_elem_size, s_indices, s_weights = skin_pack
@@ -801,12 +897,18 @@ def _write_cloth_bundle_usda_ascii(output_path, root_prim_name, sim_mesh, render
 			lines.append('            uniform token elementType = "face"')
 			lines.append('            uniform token familyName = "pattern"')
 			lines.append("            int[] indices = [%s]" % pat_indices)
-			if not is_sim and pat.explicit_sim_targets:
+			if is_sim:
+				if pat.proxy_id:
+					lines.append("            custom string zion:proxyId = " + json.dumps(pat.proxy_id))
+				for name, kind, value in cloth_materials.attributes(pat.physics):
+					lines.append("            custom %s %s = %s" % (kind, name, json.dumps(value, ensure_ascii=False, allow_nan=False)))
+			if not is_sim:
 				target_paths = [
 					"</%s/%s/%s>" % (root_name, sim_prim_name, _sanitize_usd_identifier(t))
-					for t in pat.explicit_sim_targets
+					for t in (pat.explicit_sim_targets or [pat.block_name])
 				]
-				lines.append("            rel chaos:simTarget = [%s]" % ", ".join(target_paths))
+				for relation in (("simPattern", "chaos:simTarget") if pat.explicit_sim_targets else ("simPattern",)):
+					lines.append("            rel %s = [%s]" % (relation, ", ".join(target_paths)))
 			lines.append("        }")
 
 		for sel in mesh_data.selections:
@@ -886,7 +988,6 @@ def _write_cloth_bundle_usda_ascii(output_path, root_prim_name, sim_mesh, render
 		for mat_id, mat_sub in render_materials_unique:
 			lines.append('        def Material "%s"' % mat_id)
 			lines.append("        {")
-			lines.append('            custom string zion:slotName = "%s"' % mat_sub.material_name.replace('"', '\\"'))
 			lines.append("            token outputs:surface.connect = </%s/Materials/%s/PreviewSurface.outputs:surface>" % (root_name, mat_id))
 			if mat_sub.unreal_material_path:
 				lines.append("            token outputs:unreal:surface.connect = </%s/Materials/%s/UnrealShader.outputs:surface>" % (root_name, mat_id))
@@ -979,6 +1080,8 @@ def _try_write_cloth_bundle_with_pxr(output_path, root_prim_name, sim_mesh, rend
 	root_prim = root_scope.GetPrim()
 	stage.SetDefaultPrim(root_prim)
 	prepend_api_schema(root_prim, "ClothRootAPI")
+	root_prim.CreateAttribute("zion:clothMode", Sdf.ValueTypeNames.Token, custom=True).Set(
+		"SimOnly" if skm_bindings is not None else "Standalone")
 
 	mat_scope_path = root_path.AppendChild("Materials")
 	if render_materials_unique:
@@ -986,7 +1089,6 @@ def _try_write_cloth_bundle_with_pxr(output_path, root_prim_name, sim_mesh, rend
 		for mat_id, mat_sub in render_materials_unique:
 			mat_path = mat_scope_path.AppendChild(mat_id)
 			mat_prim = UsdShade.Material.Define(stage, mat_path)
-			mat_prim.GetPrim().CreateAttribute("zion:slotName", Sdf.ValueTypeNames.String, True).Set(mat_sub.material_name)
 			preview_shader = UsdShade.Shader.Define(stage, mat_path.AppendChild("PreviewSurface"))
 			preview_shader.CreateIdAttr("UsdPreviewSurface")
 			preview_shader.CreateInput("diffuseColor", Sdf.ValueTypeNames.Color3f).Set(Gf.Vec3f(0.5, 0.5, 0.5))
@@ -1035,15 +1137,6 @@ def _try_write_cloth_bundle_with_pxr(output_path, root_prim_name, sim_mesh, rend
 				UsdGeom.Tokens.vertex
 			)
 			w_primvar.Set(Vt.FloatArray(weights))
-			if map_name in mesh_data.weight_map_authored_blocks:
-				authored_tokens = [_sanitize_usd_identifier(b) for b in mesh_data.weight_map_authored_blocks[map_name]]
-				scope_attr = prim.CreateAttribute(
-					"chaos:weightMapAuthoredBlocks:" + clean_map_name,
-					Sdf.ValueTypeNames.TokenArray,
-					True,
-					UsdGeom.Sdf.VariabilityUniform if hasattr(UsdGeom, "Sdf") else Sdf.VariabilityUniform
-				)
-				scope_attr.Set(Vt.TokenArray(authored_tokens))
 
 		if skin_pack is not None:
 			s_joints, s_elem_size, s_indices, s_weights = skin_pack
@@ -1076,11 +1169,20 @@ def _try_write_cloth_bundle_with_pxr(output_path, root_prim_name, sim_mesh, rend
 			subset.CreateFamilyNameAttr().Set("pattern")
 			subset.CreateIndicesAttr().Set(Vt.IntArray(pat.face_indices))
 			prepend_api_schema(subset.GetPrim(), pattern_api)
+			if is_sim and pat.proxy_id:
+				subset.GetPrim().CreateAttribute("zion:proxyId", Sdf.ValueTypeNames.String, custom=True).Set(pat.proxy_id)
+			if is_sim and pat.physics:
+				types = Sdf.ValueTypeNames
+				attr_types = {"int": types.Int, "string": types.String, "int[]": types.IntArray,
+					"string[]": types.StringArray, "float[]": types.FloatArray}
+				for name, kind, value in cloth_materials.attributes(pat.physics):
+					subset.GetPrim().CreateAttribute(name, attr_types[kind], custom=True).Set(value)
 
-			if not is_sim and pat.explicit_sim_targets:
-				rel = subset.GetPrim().CreateRelationship("chaos:simTarget", custom=True)
-				for target_block in pat.explicit_sim_targets:
-					rel.AddTarget(root_path.AppendChild(sim_prim_name).AppendChild(_sanitize_usd_identifier(target_block)))
+			if not is_sim:
+				targets = [root_path.AppendChild(sim_prim_name).AppendChild(_sanitize_usd_identifier(t))
+					for t in (pat.explicit_sim_targets or [pat.block_name])]
+				for relation in (("simPattern", "chaos:simTarget") if pat.explicit_sim_targets else ("simPattern",)):
+					subset.GetPrim().CreateRelationship(relation, custom=(relation != "simPattern")).SetTargets(targets)
 
 		for sel in mesh_data.selections:
 			sel_name = _sanitize_usd_identifier(sel.name)
@@ -1167,6 +1269,23 @@ def export_cloth_bundle_to_usd(
 		err_text = "\n".join(str(e) for e in errors)
 		raise ValueError(u"布料拓扑或配对体检未通过，已阻断导出:\n" + err_text)
 
+	# 点选区经过原生导入器的顶点重排和缝合。真实的 1 不能按数值与补白区分。
+	if sim_mesh.missing_weight_vertices:
+		sim_mesh = copy.copy(sim_mesh)
+		sim_mesh.selections = list(sim_mesh.selections)
+		for name, missing in sorted(sim_mesh.missing_weight_vertices.items()):
+			if missing:
+				sim_mesh.selections.append(ZionClothSelectionSubset(
+					"ZionMissing_" + _sanitize_usd_identifier(name), "point", sorted(missing)))
+
+	if any(p.physics for p in sim_mesh.patterns):
+		# 同一份已体检数据可重复导出，材质派生数据只存在于写出副本。
+		maps = cloth_materials.bake(sim_mesh)
+		sim_mesh = copy.copy(sim_mesh)
+		sim_mesh.weight_maps = {**sim_mesh.weight_maps, **maps}
+		blocks = [p.block_name for p in sim_mesh.patterns if p.physics]
+		sim_mesh.weight_map_authored_blocks = {**sim_mesh.weight_map_authored_blocks, **dict.fromkeys(maps, blocks)}
+
 	ext = os.path.splitext(output_path)[1].lower()
 	if prefer_pxr and ext in (".usd", ".usdc", ".usda"):
 		if _try_write_cloth_bundle_with_pxr(output_path, root_prim_name, sim_mesh, render_mesh, up_axis=up_axis, meters_per_unit=meters_per_unit, skm_bindings=skm_bindings):
@@ -1223,7 +1342,6 @@ def _parse_block_role_and_name(short_node_name):
 	解析 Maya Transform 命名约定（仅接受无 LOD 后缀或显式 LOD0 网格，自动剥离 LOD0 标记）：
 	- Render_<Block> / <Char>_Render_<Block> -> ("render", "<Block>", None)
 	- Sim_<Block> / <Char>_Sim_<Block>       -> ("sim", "<Block>", None)
-	- Sim_<ParentBlock>__<SubPart>           -> ("sim", "<ParentBlock>__<SubPart>", "<ParentBlock>") (自动归入 1:N 驱动组)
 	"""
 	base = short_node_name.split("|")[-1].split(":")[-1]
 	if re.search(r"(?:^|_)lod[1-9]\d*(?:$|_)", base, flags=re.IGNORECASE):
@@ -1239,12 +1357,6 @@ def _parse_block_role_and_name(short_node_name):
 		raw_sim_block = _strip_lod0_affix(sim_match.group(1))
 		if not raw_sim_block:
 			return (None, None, None)
-		if "__" in raw_sim_block:
-			parent_part, sub_part = raw_sim_block.split("__", 1)
-			parent_block = _strip_lod0_affix(parent_part)
-			sub_clean = _strip_lod0_affix(sub_part)
-			full_sim_block = "%s__%s" % (parent_block, sub_clean)
-			return ("sim", full_sim_block, parent_block)
 		return ("sim", raw_sim_block, None)
 
 	return (None, None, None)
@@ -1259,8 +1371,8 @@ def _extract_maya_skin_cluster_weights(src_long, num_local_verts, mc_module, che
 	if not skin_clusters:
 		return [], None
 
-	if check_sim_skin and len(skin_clusters) != 1:
-		raise ValueError(u"模拟网格 %s 有多个 skinCluster，无法确定蒙皮来源。" % src_long)
+	if len(skin_clusters) != 1:
+		raise ValueError(u"网格 %s 有多个 skinCluster，无法确定蒙皮来源。" % src_long)
 	skin_cluster = skin_clusters[0]
 	try:
 		import maya.api.OpenMaya as om2
@@ -1275,33 +1387,37 @@ def _extract_maya_skin_cluster_weights(src_long, num_local_verts, mc_module, che
 		joint_names = [d.fullPathName() for d in inf_dags]
 		num_infs = len(joint_names)
 		if num_infs <= 0:
-			return [], None
+			raise ValueError("无法读取 %s 的蒙皮骨骼。" % src_long)
 		comp_fn = om2.MFnSingleIndexedComponent()
 		vtx_comp = comp_fn.create(om2.MFn.kMeshVertComponent)
 		comp_fn.addElements(list(range(num_local_verts)))
 		weights_flat, inf_count = fn_skin.getWeights(dag_path, vtx_comp)
-		if inf_count <= 0:
-			return [], None
+		if inf_count != num_infs or len(weights_flat) != num_local_verts * num_infs:
+			raise ValueError("无法读取 %s 的完整蒙皮。" % src_long)
 		per_vert = []
 		for v_idx in range(num_local_verts):
 			base = v_idx * inf_count
 			v_infs = []
-			for j_idx in range(min(num_infs, inf_count)):
+			for j_idx in range(num_infs):
 				w = float(weights_flat[base + j_idx])
+				if not math.isfinite(w) or w < 0:
+					raise ValueError("%s 顶点 %d 的蒙皮权重无效。" % (src_long, v_idx))
 				if w > 1e-6:
 					v_infs.append((j_idx, w))
 			per_vert.append(v_infs)
 		return joint_names, per_vert
 	except Exception:
 		if not (hasattr(mc_module, "skinCluster") and hasattr(mc_module, "skinPercent")):
-			return [], None
+			raise
 		infs = mc_module.skinCluster(skin_cluster, query=True, influence=True) or []
 		joint_names = [mc_module.ls(j, long=True)[0] for j in infs]
 		if not joint_names:
-			return [], None
+			raise ValueError("无法读取 %s 的蒙皮骨骼。" % src_long)
 		per_vert = []
 		for v_idx in range(num_local_verts):
 			vals = mc_module.skinPercent(skin_cluster, "%s.vtx[%d]" % (src_long, v_idx), query=True, value=True) or []
+			if len(vals) != len(joint_names) or any(not math.isfinite(float(w)) or float(w) < 0 for w in vals):
+				raise ValueError("无法读取 %s 顶点 %d 的完整蒙皮。" % (src_long, v_idx))
 			v_infs = [(j_idx, float(w)) for j_idx, w in enumerate(vals) if float(w) > 1e-6]
 			per_vert.append(v_infs)
 		return joint_names, per_vert
@@ -1356,7 +1472,6 @@ def _extract_maya_combined_mesh(
 	is_sim,
 	selection_sets=None,
 	color_set_weight_names=None,
-	sim_group_by_parent=None,
 	up_axis="Z",
 	check_sim_skin=False
 ):
@@ -1370,7 +1485,6 @@ def _extract_maya_combined_mesh(
 
 	selection_sets = list(selection_sets) if selection_sets else []
 	color_set_weight_names = list(color_set_weight_names) if color_set_weight_names else []
-	sim_group_by_parent = dict(sim_group_by_parent) if sim_group_by_parent else {}
 
 	# 读取各 Maya Set 内的原始组件成员
 	raw_set_members = {}
@@ -1380,6 +1494,7 @@ def _extract_maya_combined_mesh(
 			expanded = mc.ls(members, long=True, flatten=True) or []
 			raw_set_members[set_name] = set(expanded)
 
+	vertex_ranges = {}
 	combined_points = []
 	combined_counts = []
 	combined_indices = []
@@ -1387,6 +1502,7 @@ def _extract_maya_combined_mesh(
 	combined_face_uv_indices = []
 	patterns = []
 	weight_maps = {w_name: [] for w_name in color_set_weight_names}
+	missing_weights = {w_name: set() for w_name in color_set_weight_names}
 	authored_weight_names = set()
 	authored_blocks_by_weight = {}
 	point_selections = {}
@@ -1452,14 +1568,16 @@ def _extract_maya_combined_mesh(
 			uv_offset = len(combined_uvs)
 
 			maya_pts = fn_mesh.getPoints(om2.MSpace.kWorld)
+			convert_up = up_axis.upper() == "Z" and mc.upAxis(query=True, axis=True).lower() == "y"
 			for pt in maya_pts:
-				if up_axis.upper() == "Z" and mc.upAxis(query=True, axis=True).lower() == "y":
+				if convert_up:
 					# Maya 默认 Y-up 转 UE Z-up (保持右手系 USD 约定: X'=X, Y'=-Z, Z'=Y)
 					combined_points.append((float(pt.x), float(-pt.z), float(pt.y)))
 				else:
 					combined_points.append((float(pt.x), float(pt.y), float(pt.z)))
 
 			num_local_verts = len(maya_pts)
+			vertex_ranges[block_name] = (vtx_offset, num_local_verts)
 			num_local_polys = fn_mesh.numPolygons
 
 			block_face_indices = []
@@ -1486,8 +1604,6 @@ def _extract_maya_combined_mesh(
 			if not is_sim:
 				if mc.attributeQuery("zionSimTargets", node=src_long, exists=True):
 					explicit_targets = _sim_targets(src_long)
-				elif block_name in sim_group_by_parent:
-					explicit_targets = list(sim_group_by_parent[block_name])
 
 			# 提取顶点颜色通道作为权重图（取 R 通道），并记录当前域真实绘制过该权重层的区块
 			existing_color_sets = set(fn_mesh.getColorSetNames() or [])
@@ -1501,16 +1617,22 @@ def _extract_maya_combined_mesh(
 						authored_blocks_by_weight[w_name].append(block_name)
 					colors = fn_mesh.getVertexColors(w_name)
 					for c_idx in range(num_local_verts):
-						c_val = colors[c_idx].r if c_idx < len(colors) else 1.0
+						c_val = colors[c_idx].r if c_idx < len(colors) else -1.0
+						if c_val < 0.0:
+							missing_weights[w_name].add(vtx_offset + c_idx)
+							c_val = 1.0
 						weight_maps[w_name].append(_clamp01(c_val))
 				else:
+					missing_weights[w_name].update(range(vtx_offset, vtx_offset + num_local_verts))
 					weight_maps[w_name].extend([1.0] * num_local_verts)
 
 			patterns.append(ZionClothPatternSubset(
 				block_name,
 				block_face_indices,
 				explicit_sim_targets=explicit_targets,
-				authored_weight_maps=block_authored_weights
+				authored_weight_maps=block_authored_weights,
+				proxy_id=mc.ls(src_long, uuid=True)[0] if is_sim else None,
+				physics=cloth_materials.pack(cloth_materials.read_state(src_long)) if is_sim else None
 			))
 
 			# 提取命中原节点组件的 Maya Sets（点选区与面选区）
@@ -1547,8 +1669,8 @@ def _extract_maya_combined_mesh(
 				for path in local_joints:
 					j_name = _normalize_joint_leaf_name(path)
 					# UE 按去掉命名空间的骨名匹配，跨板片的不同骨骼不能合并成同一条影响。
-					if check_sim_skin and joint_sources.setdefault(j_name.lower(), path) != path:
-						raise ValueError(u"模拟蒙皮骨骼去除命名空间后重名 %s" % j_name)
+					if joint_sources.setdefault(j_name.lower(), path) != path:
+						raise ValueError(u"蒙皮骨骼去除命名空间后重名 %s" % j_name)
 					g_idx = combined_skin_joint_to_idx.get(j_name)
 					if g_idx is None:
 						g_idx = len(combined_skin_joints)
@@ -1594,6 +1716,8 @@ def _extract_maya_combined_mesh(
 					if len(w_list) == orig_count:
 						for new_idx in range(orig_count, len(new_to_orig)):
 							w_list.append(w_list[new_to_orig[new_idx]])
+				for missing in missing_weights.values():
+					missing.update(extra for orig, extras in orig_to_extra.items() if orig in missing for extra in extras)
 				for pts in point_selections.values():
 					extra_pts = []
 					for ov in pts:
@@ -1636,7 +1760,7 @@ def _extract_maya_combined_mesh(
 			if m_faces
 		]
 
-		return ZionClothMeshData(
+		result = ZionClothMeshData(
 			prim_name=prim_name,
 			points=combined_points,
 			face_vertex_counts=combined_counts,
@@ -1646,6 +1770,7 @@ def _extract_maya_combined_mesh(
 			face_uv_indices=final_face_uvs,
 			patterns=patterns,
 			selections=selections,
+			source_block_vertex_ranges=vertex_ranges,
 			weight_maps=non_empty_weights,
 			weight_map_authored_blocks=non_empty_authored_blocks,
 			sewings=sewings,
@@ -1653,42 +1778,63 @@ def _extract_maya_combined_mesh(
 			skin_joints=combined_skin_joints if has_any_skin else None,
 			skin_vertex_influences=combined_skin_vertex_influences if has_any_skin else None
 		)
+		result.missing_weight_vertices = {key: missing_weights[key] for key in non_empty_weights if missing_weights[key]}
+		return result
 	finally:
 		for tmp in temp_nodes_to_cleanup:
 			if mc.objExists(tmp):
 				mc.delete(tmp)
 
 
-def scan_maya_cloth_scene(only_selected=False, skm_mode=False):
-	"""扫描当前 Maya 场景中符合 Render_<Block> / Sim_<Block> 命名的网格节点、自定义 Sets 及顶点颜色权重层。"""
+def _cloth_root(node):
+	"""使用离网格最近的 SK_* / SKM_* 组。LOD 分组下的独立角色部件保持独立。"""
+	path = node.rpartition("|")[0]
+	while path:
+		if re.match(r"^SKM?_", path.rsplit("|", 1)[-1].rsplit(":", 1)[-1], re.I):
+			return path
+		path = path.rpartition("|")[0]
+	return ""
+
+
+def _scope_candidates(mc, scope, only_selected, issues):
+	"""锁定长路径，不在成员丢失时回退到当前选中对象或全场景。"""
+	root = scope.get("root") or ""
+	pins = list(scope.get("nodes") or [])
+	if root:
+		pins.insert(0, root)
+	if only_selected and not pins:
+		pins = list(mc.ls(selection=True, long=True, objectsOnly=True) or [])
+	if not pins:
+		return ([] if only_selected or "nodes" in scope else mc.ls(type="transform", long=True) or []), False
+
+	candidates = set()
+	for pin in dict.fromkeys(pins):
+		matches = mc.ls(pin.split(".", 1)[0], long=True) or []
+		if len(matches) != 1:
+			issues.append(ZionClothValidationIssue("ERROR", "INVALID_SCOPE",
+				u"锁定对象已丢失或重名，请重新指定范围：%s" % pin))
+			continue
+		node = matches[0]
+		if mc.nodeType(node) == "mesh":
+			node = (mc.listRelatives(node, parent=True, fullPath=True) or [node])[0]
+		candidates.add(node)
+		candidates.update(mc.listRelatives(node, allDescendents=True, type="transform", fullPath=True) or [])
+	return sorted(candidates), True
+
+
+def scan_maya_cloth_scene(only_selected=False, skm_mode=False, scope=None):
+	"""单角色模式 B 自动扩展到整组 LOD0。指定根组或锁定对象时严格按明确范围扫描。"""
 	import maya.cmds as mc
 
-	candidates = mc.ls(selection=True, long=True) if only_selected else mc.ls(type="transform", long=True)
-	render_entries = []
-	sim_entries = []
-	sim_group_by_parent = {}
-	# 普通笔刷选区与驱动面集可以同名匹配前缀，只有显式添加驱动属性才参与绑定。
-	binding_sets = {}
-	marked_meshes = set()
-	face_sets = {}
-	render_candidates = set()
-	if skm_mode:
-		for name in mc.ls(type="objectSet") or []:
-			if mc.nodeType(name) != "objectSet" or name in ("defaultLightSet", "defaultObjectSet"):
-				continue
-			members = mc.sets(name, query=True) or []
-			# 首次指定绑定时，普通命名的高模还没有驱动属性。按面所属对象筛选，避免改动其他角色或模拟网格的选区。
-			owners = {member.split(".", 1)[0] for member in members if ".f[" in member}
-			if owners:
-				face_sets[name] = set(mc.ls(sorted(owners), long=True) or [])
-			if not mc.attributeQuery("zionSimTargets", node=name, exists=True):
-				continue
-			binding_sets[name] = mc.ls(members, flatten=True, long=True) or []
-			marked_meshes.update(m.split(".", 1)[0] for m in binding_sets[name])
-	color_sets = set()
+	scope = scope or {}
+	issues = []
+	candidates, pinned = _scope_candidates(mc, scope, only_selected, issues)
+	root = scope.get("root") or ""
+	meshes = {}
 	skipped_non_lod0 = []
-
-	for node in candidates or []:
+	for node in candidates:
+		if re.match(r"^\|(?:ZionClothAux|zionClothOverlay\d*)(?:\||$)", node):
+			continue
 		shapes = mc.listRelatives(node, shapes=True, noIntermediate=True, fullPath=True) or []
 		mesh_shapes = [s for s in shapes if mc.nodeType(s) == "mesh"]
 		if not mesh_shapes:
@@ -1696,40 +1842,85 @@ def scan_maya_cloth_scene(only_selected=False, skm_mode=False):
 		if _is_non_lod0_dag_path(node, mc_module=mc):
 			skipped_non_lod0.append(node.split("|")[-1])
 			continue
-		role, block_name, parent_block = _parse_block_role_and_name(node)
-		if skm_mode and role != "sim":
-			render_candidates.add(node)
-			render_candidates.update(mesh_shapes)
-		if role == "render":
-			render_entries.append((block_name, node))
-		elif not role and (node in marked_meshes or marked_meshes.intersection(mesh_shapes)):
-			render_entries.append((node.rsplit("|", 1)[-1], node))
-		elif role == "sim":
-			sim_entries.append((block_name, node))
-			if parent_block:
-				sim_group_by_parent.setdefault(parent_block, []).append(block_name)
+		meshes[node] = mesh_shapes
 
-		node_csets = mc.polyColorSet(node, query=True, allColorSets=True) or []
-		for cs in node_csets:
-			color_sets.add(cs)
+	render_entries, sim_entries = [], []
+	render_candidates = set()
+	roles = {n: _parse_block_role_and_name(n) for n in meshes}
+	for node, (role, block, parent_block) in roles.items():
+		if role == "sim":
+			sim_entries.append((block, node))
+			if len(meshes[node]) != 1:
+				issues.append(ZionClothValidationIssue("ERROR", "SIM_SHAPES",
+					u"代理应只有一个可见网格：%s" % node, [node]))
+		else:
+			render_candidates.update([node] + meshes[node])
 
-	builtin_sets = {"defaultLightSet", "defaultObjectSet", "initialParticleSE", "initialShadingGroup"}
+	marked = set()
+	binding_sets = {}
+	face_sets = []
 	user_sets = []
-	for obj_set in mc.ls(type="objectSet") or []:
-		if obj_set in builtin_sets or mc.nodeType(obj_set) == "shadingEngine":
+	builtin_sets = {"defaultLightSet", "defaultObjectSet", "initialParticleSE", "initialShadingGroup"}
+	for name in mc.ls(type="objectSet") or []:
+		if name in builtin_sets or mc.nodeType(name) != "objectSet":
 			continue
-		short_set_name = obj_set.rsplit(":", 1)[-1]
-		if re.match(r"^(Pin_|Sel_|Chaos_)", short_set_name, re.IGNORECASE):
-			user_sets.append(obj_set)
+		is_selection = re.match(r"^(Pin_|Sel_|Chaos_)", name.rsplit(":", 1)[-1], re.I)
+		if not (is_selection or skm_mode):
+			continue
+		members = mc.sets(name, query=True) or []
+		owners = {m.split(".", 1)[0] for m in members}
+		paths = set(mc.ls(sorted(owners), long=True) or []) if owners else set()
+		if is_selection and (not pinned or not paths.isdisjoint(meshes) or not paths.isdisjoint(render_candidates)):
+			user_sets.append(name)
+		if not skm_mode or paths.isdisjoint(render_candidates):
+			continue
+		if any(".f[" in m for m in members):
+			face_sets.append(name)
+		if mc.attributeQuery("zionSimTargets", node=name, exists=True):
+			binding_sets[name] = mc.ls(members, flatten=True, long=True) or []
+			marked.update(paths)
+			if paths.difference(render_candidates):
+				issues.append(ZionClothValidationIssue("ERROR", "BINDING_OUTSIDE_SCOPE",
+					u"驱动面集 %s 包含范围外网格或代理，请拆分面集或重选角色范围。" % name, [name]))
 
-	render_entries.sort(key=lambda item: item[0])
-	sim_entries.sort(key=lambda item: item[0])
+	if not pinned:
+		roots = sorted(set(filter(None, (_cloth_root(n) for n in meshes if skm_mode or roles[n][0]))))
+		if len(roots) == 1:
+			root = roots[0]
+		elif len(roots) > 1:
+			issues.append(ZionClothValidationIssue("ERROR", "AMBIGUOUS_SCOPE",
+				u"存在多个角色根组，请指定一个角色范围，避免混合导出：%s" % "、".join(roots), roots))
+
+	color_sets = set()
+	unscoped = []
+	for node, (role, block, _) in roles.items():
+		if role != "sim":
+			tagged = node in marked or not marked.isdisjoint(meshes[node])
+			in_root = root and (node == root or node.startswith(root + "|"))
+			if skm_mode and root and not pinned and not in_root and (role == "render" or tagged):
+				issues.append(ZionClothValidationIssue("ERROR", "AMBIGUOUS_SCOPE",
+					u"发现角色根组外的渲染网格 %s，请明确指定导出范围。" % node, [node]))
+			if role == "render":
+				render_entries.append((block, node))
+			elif skm_mode and (pinned or in_root or tagged):
+				render_entries.append((node.rsplit("|", 1)[-1], node))
+			else:
+				if skm_mode and (not root or (hasattr(mc, "listHistory") and any(
+						mc.nodeType(h) == "skinCluster" for h in (mc.listHistory(node, pdo=True) or [])))):
+					unscoped.append(node)
+				continue
+		color_sets.update(mc.polyColorSet(node, query=True, allColorSets=True) or [])
+
+	if unscoped:
+		issues.append(ZionClothValidationIssue("ERROR", "AMBIGUOUS_SCOPE",
+			u"有 %d 个普通网格未归属角色，无法确认完整 SKM。请指定根组或锁定导出对象。" % len(unscoped), unscoped))
 	return {
-		"render_entries": render_entries,
-		"sim_entries": sim_entries,
-		"sim_group_by_parent": sim_group_by_parent,
+		"root": root,
+		"scope_issues": issues,
+		"render_entries": sorted(render_entries),
+		"sim_entries": sorted(sim_entries),
 		"binding_sets": binding_sets,
-		"render_face_sets": sorted(name for name, owners in face_sets.items() if not owners.isdisjoint(render_candidates)),
+		"render_face_sets": sorted(face_sets),
 		"selection_sets": sorted(user_sets),
 		"weight_color_sets": sorted(color_sets),
 		"skipped_non_lod0": sorted(skipped_non_lod0),
@@ -1750,12 +1941,30 @@ def _sim_targets(node):
 def _binding_input(value, available):
 	"""写入场景前校验目标，只有明确清空输入框才能指定纯蒙皮。"""
 	targets = _parse_sim_targets(value)
+	if len(targets) > 1:
+		raise ValueError("每个分区只能指定一个代理。")
 	if value.strip() and not targets:
 		raise ValueError(u"请填写模拟区块名。需要纯蒙皮时请清空输入框。")
 	missing = [name for name in targets if name not in available]
 	if missing:
 		raise ValueError(u"未扫描到模拟区块 %s。请从列表添加目标，或检查扫描范围后重新扫描。" % ", ".join(missing))
 	return ",".join(targets)
+
+
+class _ClothConflict(ValueError):
+	def __init__(self, message, components=()):
+		super().__init__(message)
+		self.components = list(components)
+
+
+def default_cloth_targets(scan, key, path):
+	"""预览、重命名和 FBX 共用的网格级驱动规则。普通 SKM 部件保持纯蒙皮。"""
+	import maya.cmds as mc
+	if mc.attributeQuery("zionSimTargets", node=path, exists=True):
+		return _sim_targets(path)
+	if _parse_block_role_and_name(path)[0] != "render":
+		return []
+	return [key]
 
 
 def _collect_skm_blocks(scan):
@@ -1766,7 +1975,6 @@ def _collect_skm_blocks(scan):
 	owners = {}
 	vertex_owners = {}
 	sources = {}
-	sim_names = {name for name, _ in scan["sim_entries"]}
 	meshes = {}
 	for _, node in scan["render_entries"]:
 		shapes = mc.listRelatives(node, shapes=True, noIntermediate=True, fullPath=True, type="mesh") or []
@@ -1780,19 +1988,30 @@ def _collect_skm_blocks(scan):
 		key = _sanitize_usd_identifier(raw_name)
 		if key.lower() in sources:
 			raise ValueError(u"驱动区块重名 %s 和 %s" % (sources[key.lower()], source))
+		overlap = sorted(set(members).intersection(owners))
+		if overlap:
+			face = overlap[0]
+			raise _ClothConflict(u"%s 同时属于 %s 和 %s，每个面只能属于一个分区。共 %d 个重叠面。" %
+				(face, owners[face], source, len(overlap)), overlap)
 		for face in members:
-			if face in owners:
-				raise ValueError(u"%s 同时属于 %s 和 %s，多个目标请在同一面集内用逗号指定。" % (face, owners[face], source))
 			owners[face] = source
 		# 每个最终渲染顶点只能保留一份变形映射，不能将相邻区块的三角形搜索范围静默合并。
 		components = mc.polyListComponentConversion(sorted(members), fromFace=True, toVertex=True)
+		if len(targets) > 1:
+			raise _ClothConflict("%s 包含多个代理，请指定一个代理或纯蒙皮。" % source, sorted(members))
 		target_set = frozenset(targets)
+		conflicts = []
 		for vertex in mc.ls(components, long=True, flatten=True):
 			other = vertex_owners.get(vertex)
 			if other and other[1] != target_set:
-				raise ValueError(u"共享顶点 %s 的驱动目标冲突，%s（%s）和 %s（%s）需要统一目标或在渲染网格上断开边界。" % (
-					vertex, other[0], ", ".join(sorted(other[1])) or u"纯蒙皮", source, ", ".join(targets) or u"纯蒙皮"))
-			vertex_owners[vertex] = (source, target_set)
+				conflicts.append(vertex)
+			else:
+				vertex_owners[vertex] = (source, target_set)
+		if conflicts:
+			vertex = conflicts[0]
+			other = vertex_owners[vertex]
+			raise _ClothConflict(u"共享顶点 %s 的驱动目标冲突，%s（%s）和 %s（%s）需要统一目标或在渲染网格上断开边界。共 %d 个冲突点。" % (
+				vertex, other[0], ", ".join(sorted(other[1])) or u"纯蒙皮", source, ", ".join(targets) or u"纯蒙皮", len(conflicts)), conflicts)
 		sources[key.lower()] = source
 		faces[key] = sorted(members)
 		bindings[key] = targets
@@ -1814,15 +2033,48 @@ def _collect_skm_blocks(scan):
 			add_faces(name, name, _sim_targets(name), selected)
 
 	for block, node in scan["render_entries"]:
-		remaining = set(mc.ls(node + ".f[*]", flatten=True, long=True)).difference(owners)
+		all_faces = set(mc.ls(node + ".f[*]", flatten=True, long=True) or [])
+		if not all_faces:
+			raise _ClothConflict(u"渲染网格无可导出的面：%s" % node, [node])
+		remaining = all_faces.difference(owners)
 		if not remaining:
 			continue
-		if mc.attributeQuery("zionSimTargets", node=node, exists=True):
-			targets = _sim_targets(node)
-		else:
-			targets = scan["sim_group_by_parent"].get(block, [block] if block in sim_names else [])
+		targets = default_cloth_targets(scan, block, node)
 		add_faces(block, node, targets, remaining)
 	return bindings, faces
+
+
+# 只写到配套 FBX 的临时 Transform。Interchange 两种 FBX 解析器都能读取字符串用户属性。
+_POINT_BINDING_ATTR = "zionClothPointsV1"
+
+
+def _encode_point_bindings(point_count, corners, blocks):
+	"""按三角化后的本地控制点压缩连续分区。面序、绕序和材质分组不影响拓扑校验。"""
+	if point_count < 1 or not blocks or len(corners) != len(blocks) * 3:
+		raise ValueError("布料配套 FBX 的面和控制点数量不一致。")
+	membership = [None] * point_count
+	triangles = []
+	for face, block in enumerate(blocks):
+		if not block:
+			raise ValueError("三角化后有面缺少分区。")
+		tri = tuple(sorted(corners[face * 3:face * 3 + 3]))
+		if tri[0] < 0 or tri[2] >= point_count or tri[0] == tri[1] or tri[1] == tri[2]:
+			raise ValueError("布料配套 FBX 包含无效三角面。")
+		triangles.append(tri)
+		for index in tri:
+			if not membership[index]:
+				membership[index] = block
+			elif membership[index] != block:
+				# 同目标面集可共点，重导时仍须逐一核对这些面集的绑定。
+				membership[index] = "|".join(sorted(set(membership[index].split("|")) | {block}))
+	triangles.sort()
+	checksum = zlib.crc32(b"".join(struct.pack("<III", *tri) for tri in triangles))
+	fields = [str(point_count), str(len(triangles)), str(checksum)]
+	for block, group in groupby(membership):
+		if block and len(block) >= 1024:
+			raise ValueError("共点面集的组合名称过长，请缩短面集名。")
+		fields.append("%d:%s" % (sum(1 for _ in group), block or ""))
+	return ";".join(fields)
 
 
 def _export_staged_fbx(scene_path, face_path, fbx_path):
@@ -1846,14 +2098,27 @@ def _export_staged_fbx(scene_path, face_path, fbx_path):
 		if mc.polyEvaluate(mesh, face=True) != mc.polyEvaluate(mesh, triangle=True):
 			mc.polyTriangulate(mesh, constructionHistory=True)
 			mc.bakePartialHistory(mesh, prePostDeformers=True)
-	triangles = set(mc.ls([mesh + ".f[*]" for mesh in mesh_nodes], long=True, flatten=True))
-	for name in sets:
+	by_mesh = {node: [None] * mc.polyEvaluate(node, face=True) for node in mesh_nodes}
+	for key, name in zip(faces, sets):
 		members = mc.ls(mc.sets(name, query=True) or [], long=True, flatten=True)
-		if not members or not triangles.issuperset(members):
-			raise RuntimeError(u"三角化后面集为空或重叠 %s" % name)
-		triangles.difference_update(members)
-	if triangles:
-		raise RuntimeError(u"三角化后有 %d 个面缺少分区。" % len(triangles))
+		if not members:
+			raise RuntimeError(u"三角化后面集为空 %s" % name)
+		for member in members:
+			node, face = member.rsplit(".f[", 1)
+			index = int(face[:-1])
+			if node not in by_mesh or by_mesh[node][index] is not None:
+				raise RuntimeError(u"三角化后面集重叠或归属异常 %s" % name)
+			by_mesh[node][index] = key
+	for node, blocks in by_mesh.items():
+		fn, _ = _mesh_fn(node)
+		counts, corners = fn.getVertices()
+		if any(count != 3 for count in counts):
+			raise RuntimeError(u"FBX 临时网格未完整三角化 %s" % node)
+		value = _encode_point_bindings(fn.numVertices, list(corners), blocks)
+		if mc.attributeQuery(_POINT_BINDING_ATTR, node=node, exists=True):
+			mc.deleteAttr(node + "." + _POINT_BINDING_ATTR)
+		mc.addAttr(node, longName=_POINT_BINDING_ATTR, dataType="string")
+		mc.setAttr(node + "." + _POINT_BINDING_ATTR, value, type="string")
 
 	mel.eval("FBXResetExport;")
 	mel.eval('FBXProperty "Export|IncludeGrp|Geometry|SelectionSet" -v true;')
@@ -1867,18 +2132,7 @@ def _export_staged_fbx(scene_path, face_path, fbx_path):
 			if mc.nodeType(node) == "skinCluster":
 				for inf in (mc.skinCluster(node, query=True, influence=True) or []):
 					skin_joints.update(mc.ls(inf, long=True) or [])
-	root_joints = set()
-	for jnt in skin_joints:
-		cur = jnt
-		while True:
-			parents = mc.listRelatives(cur, parent=True, fullPath=True) or []
-			if not parents or mc.nodeType(parents[0]) != "joint":
-				break
-			cur = parents[0]
-		root_joints.add(cur)
-	export_joints = set(root_joints)
-	for rj in root_joints:
-		export_joints.update(mc.listRelatives(rj, allDescendents=True, type="joint", fullPath=True) or [])
+	export_joints = _skin_joint_trees(mc, skin_joints)
 	joints_to_export = sorted(export_joints) if export_joints else (mc.ls(type="joint", long=True) or [])
 	mc.select(mesh_nodes + joints_to_export, replace=True, noExpand=True)
 	mel.eval('FBXExport -f "%s" -s;' % fbx_path.replace("\\", "/").replace('"', '\\"'))
@@ -1974,7 +2228,293 @@ def suggest_cloth_export_names(render_entries, scene_file=""):
 	return "CA_Hero_ClothPart", "SK_Hero_ClothPart"
 
 
+def _mesh_fn(node):
+	import maya.api.OpenMaya as om
+	selection = om.MSelectionList()
+	selection.add(node)
+	dag = selection.getDagPath(0)
+	dag.extendToShape()
+	return om.MFnMesh(dag), dag
+
+
+def _sim_source_issues(scan):
+	"""使用原始网格面号定位缺失 UV。三角化后的面号不能直接用于 Maya 选面。"""
+	import maya.api.OpenMaya as om
+	issues = []
+	if not hasattr(om, "MItMeshEdge"):
+		return issues
+	for _, node in scan["sim_entries"]:
+		fn, dag = _mesh_fn(node)
+		try:
+			state = cloth_materials.read_state(node)
+			if state:
+				cloth_materials.validate(cloth_materials.pack(state))
+		except (ValueError, KeyError, TypeError, IndexError) as exc:
+			issues.append(ZionClothValidationIssue("ERROR", "MATERIAL_INVALID", "%s · %s" % (node, exc), [node]))
+		sets = fn.getUVSetNames()
+		if not sets:
+			bad = list(range(fn.numPolygons))
+		else:
+			counts, ids = fn.getAssignedUVs(sets[0])
+			corners, _ = fn.getVertices()
+			u, v = fn.getUVs(sets[0])
+			bad = []
+			offset = 0
+			for i, size in enumerate(corners):
+				n = counts[i] if i < len(counts) else 0
+				if size != n or any(j < 0 or j >= len(u) or not (math.isfinite(u[j]) and math.isfinite(v[j]))
+						for j in ids[offset:offset + n]):
+					bad.append(i)
+				offset += n
+		if bad:
+			issues.append(ZionClothValidationIssue("ERROR", "SIM_MISSING_UV",
+				u"%s 有 %d 个面缺少有效 UV，请展开第一套 UV。" % (node, len(bad)),
+				["%s.f[%d]" % (node, f) for f in bad]))
+		if not fn.numVertices or not fn.numPolygons:
+			issues.append(ZionClothValidationIssue("ERROR", "EMPTY_SIM_MESH", u"空代理 %s。" % node, [node]))
+		edges = om.MItMeshEdge(dag)
+		non_manifold = []
+		while not edges.isDone():
+			if edges.numConnectedFaces() > 2:
+				non_manifold.append("%s.e[%d]" % (node, edges.index()))
+			edges.next()
+		if non_manifold:
+			issues.append(ZionClothValidationIssue("ERROR", "SIM_NON_MANIFOLD_EDGE",
+				u"%s 有 %d 条非流形边，请在源代理修复。" % (node, len(non_manifold)), non_manifold))
+	return issues
+
+
+def _locate_issues(issues, sim, scan, faces):
+	"""把合并、三角化及拆缝后的组件编号还原到每块源代理。"""
+	original = {b: a for pairs in getattr(sim, "sewings", {}).values() for a, b in pairs}
+	ranges = []
+	if any(i.components and isinstance(i.components[0], int) for i in issues):
+		for name, node in scan["sim_entries"]:
+			start, count = sim.source_block_vertex_ranges.get(name, (0, 0))
+			ranges.append((start, start + count, node))
+	for issue in issues:
+		if issue.components and isinstance(issue.components[0], int):
+			indices = issue.components
+			if issue.code == "SIM_DEGENERATE_FACES":
+				indices = [vi for f in indices for vi in sim.face_vertex_indices[3*f:3*f + 3]]
+			verts = sorted({original.get(i, i) for i in indices})
+			issue.components = ["%s.vtx[%d]" % (node, i - start) for start, end, node in ranges for i in verts if start <= i < end]
+		if issue.components:
+			continue
+		if issue.code in ("MISSING_EXPLICIT_SIM_TARGET", "UNPAIRED_RENDER_BLOCK"):
+			names = re.findall(r"'([^']+)'", issue.message)
+			if names:
+				issue.components = (faces or {}).get(names[0]) or [node for k, node in scan["render_entries"] if names[0] == k]
+		elif issue.code == "UNUSED_SIM_BLOCKS":
+			names = set(issue.message.split(": ", 1)[-1].split(", "))
+			issue.components = [node for k, node in scan["sim_entries"] if k in names]
+
+
+def _fbx_fingerprint(scan, bindings, faces, issues):
+	"""仅对影响 SKM 的场景内容求摘要。模拟顶点位置、权重与 Pin 不触发重导 FBX。"""
+	import maya.cmds as mc
+	import maya.api.OpenMaya as om
+	import maya.api.OpenMayaAnim as oma
+	digest = hashlib.sha256()
+	joints = set()
+	def put(value):
+		digest.update(json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8"))
+		digest.update(b"\0")
+
+	def numbers(values, fmt="d"):
+		# 定长二进制表示，避免在大网格中生成海量十进制浮点字符串。
+		values = array(fmt, values)
+		put(len(values))
+		digest.update(values)
+
+	put([_POINT_BINDING_ATTR, scan["scene_unit"], mc.upAxis(q=True, axis=True), bindings])
+	# 代理移动与重刷权重允许只更新 USD，改拓扑则重新验证整套映射。
+	for block, node in scan["sim_entries"]:
+		fn, _ = _mesh_fn(node)
+		put([block, fn.numVertices])
+		for seq in fn.getVertices():
+			numbers(seq, "i")
+	for key, members in sorted(faces.items()):
+		put(key)
+		put(members)
+	for _, node in scan["render_entries"]:
+		fn, dag = _mesh_fn(node)
+		put(node)
+		for seq in fn.getVertices():
+			numbers(seq, "i")
+		numbers(c for p in fn.getPoints(om.MSpace.kWorld) for c in (p.x, p.y, p.z))
+		for uv in fn.getUVSetNames():
+			put(uv)
+			for seq in fn.getUVs(uv):
+				numbers(seq, "f")
+			for seq in fn.getAssignedUVs(uv):
+				numbers(seq, "i")
+		numbers(c for n in fn.getNormals() for c in (n.x, n.y, n.z))
+		for seq in fn.getNormalIds():
+			numbers(seq, "i")
+		for layer in fn.getColorSetNames():
+			put(layer)
+			numbers(c for color in fn.getFaceVertexColors(layer) for c in (color.r, color.g, color.b, color.a))
+		groups, indices = fn.getConnectedShaders(dag.instanceNumber())
+		for obj in groups:
+			group = om.MFnDependencyNode(obj).name()
+			put([group, mc.listConnections(group + ".surfaceShader", source=True, destination=False) or []])
+		numbers(indices, "i")
+		skins = [x for x in (mc.listHistory(node, pdo=True) or []) if mc.nodeType(x) == "skinCluster"]
+		if not skins:
+			issues.append(ZionClothValidationIssue("WARNING", "RENDER_NO_SKIN",
+				u"%s 没有 skinCluster，请确认是否应该作为角色部件导出。" % node, [node]))
+		for skin in skins:
+			selection = om.MSelectionList()
+			selection.add(skin)
+			cluster = oma.MFnSkinCluster(selection.getDependNode(0))
+			influences = cluster.influenceObjects()
+			put([j.fullPathName() for j in influences])
+			for influence in influences:
+				joints.add(influence.fullPathName())
+				put(mc.getAttr("%s.bindPreMatrix[%d]" % (skin, cluster.indexForInfluenceObject(influence))))
+			# 分块读取，避免百万面高模 × 数百骨骼的临时权重数组。
+			for start in range(0, fn.numVertices, 4096):
+				components = om.MFnSingleIndexedComponent()
+				comp = components.create(om.MFn.kMeshVertComponent)
+				components.addElements(list(range(start, min(start + 4096, fn.numVertices))))
+				weights, _ = cluster.getWeights(dag, comp)
+				numbers(weights)
+	trees = _skin_joint_trees(mc, joints)
+	names = {}
+	for joint in sorted(trees):
+		key = _normalize_joint_leaf_name(joint).lower()
+		if key in names:
+			issues.append(ZionClothValidationIssue("ERROR", "DUPLICATE_SKM_JOINT",
+				u"角色骨架存在去掉命名空间后重名的骨骼：%s 和 %s。请检查导出范围。" % (names[key], joint),
+				[names[key], joint]))
+		names[key] = joint
+		put([joint, mc.xform(joint, query=True, matrix=True, worldSpace=True)])
+	return digest.hexdigest(), sorted(trees)
+
+
+def _skin_joint_trees(mc, skin_joints):
+	roots = set()
+	visited = set()
+	for cur in skin_joints:
+		while cur and cur not in visited:
+			visited.add(cur)
+			parent = cur.rpartition("|")[0]
+			if not parent or mc.nodeType(parent) != "joint":
+				roots.add(cur)
+				break
+			cur = parent
+	joints = set(roots)
+	for root in roots:
+		joints.update(mc.listRelatives(root, allDescendents=True, type="joint", fullPath=True) or [])
+	return joints
+
+
+@contextmanager
+def _without_temporary_undo():
+	"""后台临时克隆、三角化和清理不应占用一次美术撤销。"""
+	import maya.cmds as mc
+	enabled = hasattr(mc, "undoInfo") and mc.undoInfo(query=True, state=True)
+	if enabled:
+		mc.undoInfo(stateWithoutFlush=False)
+	try:
+		yield
+	finally:
+		if enabled:
+			mc.undoInfo(stateWithoutFlush=True)
+
+
 @_preserve_selection()
+@_without_temporary_undo()
+def inspect_cloth_scene(scan, skm_mode=False, apply_standard_weight_aliases=True,
+		extra_sets=None, weight_color_sets=None, weight_map_renames=None, export_pin_sets=True):
+	"""供体检和导出共用的唯一数据准备路径。提取、分区、指纹错误均纳入体检表。
+
+	export_pin_sets 为 False 时不把 Pin_* 点选集写入 USD。固定点本身由 MaxDistance 权重图表达，
+	Pin_* 只是编辑用的选择集；Sel_*、Chaos_* 不受影响。
+	"""
+	issues = list(scan.get("scope_issues", []))
+	sim_data = ren_data = bindings = faces = fingerprint = None
+	joints = []
+	sel = scan["selection_sets"] if extra_sets is None else extra_sets
+	if not export_pin_sets:
+		sel = [s for s in sel if not re.match(r"^Pin_", s.rsplit(":", 1)[-1], re.I)]
+	colors = scan["weight_color_sets"] if weight_color_sets is None else weight_color_sets
+	sims, renders = scan["sim_entries"], scan["render_entries"]
+	sim_nodes = [n for _, n in sims]
+	ren_nodes = [n for _, n in renders]
+
+	def fail(code, exc, nodes):
+		issues.append(ZionClothValidationIssue("ERROR", code, str(exc), getattr(exc, "components", None) or nodes))
+
+	if sims:
+		try:
+			bad = _sim_source_issues(scan)
+			issues.extend(bad)
+			if not bad:
+				sim_data = _extract_maya_combined_mesh(sims, "SimMesh", True, sel, colors, check_sim_skin=skm_mode)
+				if sim_data is None:
+					raise ValueError("模拟代理提取失败。")
+				if apply_standard_weight_aliases:
+					apply_weight_map_aliases(sim_data, weight_map_renames)
+		except Exception as exc:
+			fail("SIM_EXTRACT", exc, sim_nodes)
+	else:
+		fail("EMPTY_SIM_MESH", u"未找到 Sim_* 代理，请先创建或接入代理。", [])
+	if not renders:
+		fail("EMPTY_RENDER_MESH", u"未找到渲染网格，请检查角色范围、Render_* 命名或面集绑定。", [])
+	elif skm_mode:
+		try:
+			bindings, faces = _collect_skm_blocks(scan)
+			if not any(bindings.values()):
+				fail("SKM_EMPTY_BINDINGS", u"角色全部保持纯蒙皮，请为至少一个渲染分区指定模拟代理。", ren_nodes)
+		except Exception as exc:
+			fail("BINDING_CONFLICT", exc, ren_nodes)
+	else:
+		try:
+			ren_data = _extract_maya_combined_mesh(renders, "RenderMesh", False, sel, colors)
+			if ren_data is None:
+				raise ValueError("渲染网格提取失败。")
+			if apply_standard_weight_aliases:
+				apply_weight_map_aliases(ren_data, weight_map_renames)
+			joints = list(getattr(ren_data, "skin_joints", []))
+		except Exception as exc:
+			fail("RENDER_EXTRACT", exc, ren_nodes)
+
+	if sim_data and (ren_data or bindings is not None):
+		try:
+			for pat, node in zip(sim_data.patterns, sim_nodes):
+				if "MaxDistance" not in pat.authored_weight_maps:
+					issues.append(ZionClothValidationIssue("WARNING", "MISSING_MAX_DISTANCE",
+						u"%s 没有 MaxDistance，可在权重页创建或在 UE 中制作。" % node, [node]))
+			issues.extend(validate_cloth_export_bundle(sim_data, ren_data, scan["scene_unit"], bindings))
+		except Exception as exc:
+			fail("BUNDLE_INVALID", exc, sim_nodes + ren_nodes)
+	elif scan["scene_unit"] != "cm":
+		fail("UNIT_MISMATCH", u"场景单位需为 cm。", [])
+	if skm_mode and bindings:
+		try:
+			fingerprint, joints = _fbx_fingerprint(scan, bindings, faces, issues)
+		except Exception as exc:
+			# 指纹无法计算时不得推荐仅更新 USD。
+			issues.append(ZionClothValidationIssue("WARNING", "SKM_FINGERPRINT",
+				u"未能完整比对 SKM，请成对导出：%s" % exc, ren_nodes))
+	_locate_issues(issues, sim_data, scan, faces)
+	rows = build_cloth_check_rows(scan, sim_data, ren_data, bindings, issues, skm_mode)
+	sew_count = sum(len(pairs) for pairs in getattr(sim_data, "sewings", {}).values())
+	log = [
+		u"模式 %s · %s · LOD0" % ("B" if skm_mode else "A", scan["scene_unit"]),
+		u"渲染网格 (%d)：%s" % (len(ren_nodes), "、".join(ren_nodes)),
+		u"模拟代理 (%d)：%s" % (len(sim_nodes), "、".join(sim_nodes)),
+		u"排除的其他 LOD：%s" % ("、".join(scan.get("skipped_non_lod0", [])) or u"无"),
+	]
+	log.extend(str(i) for i in issues)
+	return dict(rows=rows, sim_data=sim_data, ren_data=ren_data, bindings=bindings, faces=faces,
+		fingerprint=fingerprint, joints=joints, issues=issues, sew_count=sew_count, log="\n".join(log))
+
+
+@_preserve_selection()
+@_without_temporary_undo()
 def export_maya_cloth_to_usd(
 	output_path,
 	root_prim_name,
@@ -1985,75 +2525,45 @@ def export_maya_cloth_to_usd(
 	weight_map_renames=None,
 	skm_mode=False,
 	export_fbx=True,
-	fbx_output_path=None
+	fbx_output_path=None,
+	scope=None,
+	export_pin_sets=True
 ):
-	"""从当前 Maya 场景一键执行体检、后台临时三角化并写出 UE 5.8 OpenUSD 布料文件。"""
-	scan = scan_maya_cloth_scene(only_selected=only_selected, skm_mode=skm_mode)
-	selected_sets = extra_sets if extra_sets is not None else scan["selection_sets"]
-	selected_weights = weight_color_sets if weight_color_sets is not None else scan["weight_color_sets"]
-
-	sim_data = _extract_maya_combined_mesh(
-		scan["sim_entries"],
-		prim_name="SimMesh",
-		is_sim=True,
-		selection_sets=selected_sets,
-		color_set_weight_names=selected_weights,
-		check_sim_skin=skm_mode
-	)
-	if skm_mode:
-		bindings, faces = _collect_skm_blocks(scan)
-		usd_path = os.path.abspath(output_path)
-		if os.path.splitext(usd_path)[1].lower() not in (".usd", ".usda", ".usdc"):
-			raise ValueError(u"请指定 .usd、.usda 或 .usdc 输出路径。")
-		if not export_fbx:
-			return export_cloth_bundle_to_usd(
-				usd_path,
-				root_prim_name,
-				sim_data,
-				None,
-				scene_unit=scan["scene_unit"],
-				skm_bindings=bindings,
-				apply_standard_weight_aliases=apply_standard_weight_aliases,
-				weight_map_renames=weight_map_renames
-			)
-		fbx_path = os.path.abspath(fbx_output_path) if fbx_output_path else (os.path.splitext(usd_path)[0] + ".fbx")
-		directory = os.path.dirname(usd_path)
-		fbx_dir = os.path.dirname(fbx_path)
-		os.makedirs(directory, exist_ok=True)
-		os.makedirs(fbx_dir, exist_ok=True)
-		with tempfile.TemporaryDirectory(dir=directory) as staging:
-			usd_tmp = os.path.join(staging, os.path.basename(usd_path))
-			issues = export_cloth_bundle_to_usd(usd_tmp, root_prim_name, sim_data, None,
-				scene_unit=scan["scene_unit"], skm_bindings=bindings,
-				apply_standard_weight_aliases=apply_standard_weight_aliases, weight_map_renames=weight_map_renames)
+	"""重新读取锁定的范围并复用体检结果，临时三角化及复制不会修改源网格。"""
+	scan = scan_maya_cloth_scene(only_selected=only_selected, skm_mode=skm_mode, scope=scope)
+	report = inspect_cloth_scene(scan, skm_mode, apply_standard_weight_aliases, extra_sets, weight_color_sets, weight_map_renames,
+		export_pin_sets=export_pin_sets)
+	errors = [str(issue) for issue in report["issues"] if issue.severity == "ERROR"]
+	if errors:
+		raise ValueError(u"体检未通过，已阻断导出：\n" + "\n".join(errors))
+	usd_path = os.path.abspath(output_path)
+	if os.path.splitext(usd_path)[1].lower() not in (".usd", ".usda", ".usdc"):
+		raise ValueError(u"请指定 .usd、.usda 或 .usdc 输出路径。")
+	directory = os.path.dirname(usd_path)
+	os.makedirs(directory, exist_ok=True)
+	with tempfile.TemporaryDirectory(dir=directory) as staging:
+		usd_tmp = os.path.join(staging, os.path.basename(usd_path))
+		export_cloth_bundle_to_usd(
+			usd_tmp, root_prim_name, report["sim_data"], report["ren_data"],
+			scene_unit=scan["scene_unit"], skm_bindings=report["bindings"], apply_standard_weight_aliases=False)
+		if skm_mode and export_fbx:
+			fbx_path = os.path.abspath(fbx_output_path) if fbx_output_path else (os.path.splitext(usd_path)[0] + ".fbx")
+			if not fbx_path.lower().endswith(".fbx"):
+				raise ValueError(u"请指定 .fbx 输出路径。")
+			fbx_dir = os.path.dirname(fbx_path)
+			os.makedirs(fbx_dir, exist_ok=True)
 			# FBX 材质中的相对贴图路径按文件所在目录计算，临时文件与成品必须同层。
 			fd, fbx_tmp = tempfile.mkstemp(suffix=".fbx", dir=fbx_dir)
 			os.close(fd)
 			try:
-				_write_skm_fbx(fbx_tmp, staging, scan, faces)
+				_write_skm_fbx(fbx_tmp, staging, scan, report["faces"])
 				_publish_pair(usd_tmp, usd_path, fbx_tmp, fbx_path)
 			finally:
 				if os.path.isfile(fbx_tmp):
 					os.remove(fbx_tmp)
-		return issues
-	render_data = _extract_maya_combined_mesh(
-		scan["render_entries"],
-		prim_name="RenderMesh",
-		is_sim=False,
-		selection_sets=selected_sets,
-		color_set_weight_names=selected_weights,
-		sim_group_by_parent=scan["sim_group_by_parent"]
-	)
-
-	return export_cloth_bundle_to_usd(
-		output_path=output_path,
-		root_prim_name=root_prim_name,
-		sim_mesh=sim_data,
-		render_mesh=render_data,
-		scene_unit=scan["scene_unit"],
-		apply_standard_weight_aliases=apply_standard_weight_aliases,
-		weight_map_renames=weight_map_renames
-	)
+		else:
+			os.replace(usd_tmp, usd_path)
+	return report["issues"]
 
 
 def _get_qt_modules():
@@ -2068,154 +2578,78 @@ def _get_qt_modules():
 
 
 def build_cloth_check_rows(scan, sim_data=None, ren_data=None, bindings=None, issues=None, skm_mode=False):
-	"""将扫描结果与体检问题整理为 5 列表格行，便于 CheckReport 展示与离线单测。"""
-	rows = []
+	"""同一问题只出现一次，每条错误单独保留源组件及修复入口。"""
 	scan = scan or {}
-	issues = list(issues or [])
-	issue_map = {getattr(it, "code", ""): it for it in issues if getattr(it, "code", "")}
-	used_codes = set()
-
-	def issue_status(item):
-		sev = str(getattr(item, "severity", "WARNING")).upper()
-		return "ERROR" if sev == "ERROR" else "WARN"
-
-	# 1. 场景线性单位
+	sims = scan.get("sim_entries", [])
+	renders = scan.get("render_entries", [])
 	unit = scan.get("scene_unit", "cm")
-	unit_issue = issue_map.get("UNIT_NOT_CM")
-	if unit_issue:
-		used_codes.add("UNIT_NOT_CM")
-		rows.append({
-			"status": issue_status(unit_issue),
-			"item": u"场景单位",
-			"actual": str(unit),
-			"rule": u"cm（厘米）",
-			"advice": u"在 Maya 设置 Windows → Settings/Preferences → Preferences → Working Units 为 centimeter。"
-		})
-	else:
-		rows.append({
-			"status": "PASS",
-			"item": u"场景单位",
-			"actual": str(unit),
-			"rule": u"cm（厘米）",
-			"advice": u"-"
-		})
+	items = list(issues or [])
+	rows = []
 
-	# 2. 模拟代理与 UV
-	sim_entries = scan.get("sim_entries") or []
-	sim_names = ", ".join(k for k, _ in sim_entries) if sim_entries else u"无"
-	uv_codes = [c for c in ("EMPTY_SIM_MESH", "SIM_MISSING_UV", "SIM_UV_COUNT_MISMATCH", "SIM_WELDED_ACROSS_UV_SEAM") if c in issue_map]
-	if not sim_entries:
-		rows.append({
-			"status": "ERROR",
-			"item": u"模拟代理",
-			"actual": u"0 个",
-			"rule": u"至少 1 个 Sim_<区块> 且 UV 完整",
-			"advice": u"将代理网格命名为 Sim_<区块名> 并展开 2D UV。"
-		})
-	elif uv_codes:
-		first = issue_map[uv_codes[0]]
-		used_codes.update(uv_codes)
-		rows.append({
-			"status": issue_status(first),
-			"item": u"模拟代理与 UV",
-			"actual": sim_names,
-			"rule": u"Sim_<区块> 具备完整 UV",
-			"advice": getattr(first, "message", u"检查模拟网格 UV 展开。")
-		})
-	else:
-		rows.append({
-			"status": "PASS",
-			"item": u"模拟代理与 UV",
-			"actual": u"%d 块 (%s)" % (len(sim_entries), sim_names),
-			"rule": u"Sim_<区块> 具备完整 UV",
-			"advice": u"-"
-		})
+	def add(status, item, actual, rule, advice="-", components=(), fix=""):
+		rows.append(dict(status=status, item=item, actual=actual, rule=rule, advice=advice,
+			components=list(components), fix=fix))
 
-	# 3. 模拟拓扑与自动拆缝
-	topo_codes = [c for c in ("SIM_NON_MANIFOLD_EDGE", "SIM_DEGENERATE_FACES", "SIM_OPEN_SEAM_WITHOUT_SEWING", "SIM_NOT_TRIANGULATED") if c in issue_map]
-	sew_count = sum(len(v) for v in getattr(sim_data, "sewings", {}).values()) if sim_data else 0
-	if topo_codes:
-		worst = next((issue_map[c] for c in topo_codes if issue_status(issue_map[c]) == "ERROR"), issue_map[topo_codes[0]])
-		used_codes.update(topo_codes)
-		rows.append({
-			"status": issue_status(worst),
-			"item": u"代理拓扑与拆缝",
-			"actual": u"%s（缝合 %d 对）" % (worst.code, sew_count),
-			"rule": u"流形网格，闭合筒保持顶点焊接",
-			"advice": getattr(worst, "message", u"在 Maya 执行 Mesh → Cleanup 清理。")
-		})
-	else:
-		rows.append({
-			"status": "PASS" if sim_data else "WARN",
-			"item": u"代理拓扑与拆缝",
-			"actual": u"自动缝合 %d 对" % sew_count if sim_data else u"待提取",
-			"rule": u"流形网格，闭合筒保持顶点焊接",
-			"advice": u"-" if sim_data else u"补齐渲染与模拟网格后重新扫描。"
-		})
+	def category(name, codes, rule, actual, fix="", missing="", nodes=()):
+		matched = [i for i in items if i.code in codes]
+		if not matched:
+			if missing:
+				add("ERROR", name, actual, rule, missing, nodes, fix)
+			else:
+				add("PASS", name, actual, rule)
+		for i in matched:
+			items.remove(i)
+			add("ERROR" if i.severity == "ERROR" else "WARN", name, actual, rule, i.message, i.components or nodes, fix)
 
-	# 4. 渲染分区与配对
-	ren_entries = scan.get("render_entries") or []
-	pair_codes = [c for c in ("EMPTY_RENDER_MESH", "RENDER_MISSING_SIM_TARGET", "UNMATCHED_RENDER_BLOCKS", "UNUSED_SIM_BLOCKS", "SKM_EMPTY_BINDINGS") if c in issue_map]
+	category("场景单位", ("UNIT_NOT_CM", "UNIT_MISMATCH"), "cm（厘米）", unit,
+		missing="将 Maya 工作单位设为厘米。" if unit != "cm" else "")
+	for i in list(items):
+		if i.code in ("AMBIGUOUS_SCOPE", "INVALID_SCOPE", "BINDING_OUTSIDE_SCOPE"):
+			items.remove(i)
+			add("ERROR", "角色范围", scan.get("root") or "未锁定", "单角色 LOD0", i.message, i.components, "scope")
+	sim_nodes = [n for _, n in sims]
+	sim_missing = "未找到代理，请先创建 Sim_*。" if not sims else ("模拟数据未提取。" if sim_data is None else "")
+	material_tables = [p.physics for p in getattr(sim_data, "patterns", []) if p.physics]
+	if material_tables or any(i.code == "MATERIAL_INVALID" for i in items):
+		category("物理材质", ("MATERIAL_INVALID",), "每个代理一种面料",
+			"%d 个代理已指定" % len(material_tables),
+			"materials", nodes=sim_nodes)
+		if sim_data is None and sims:
+			sim_missing = ""
+	category("模拟代理与 UV", ("SIM_EXTRACT", "EMPTY_SIM_MESH", "SIM_SHAPES", "SIM_MISSING_UV",
+		"SIM_UV_COUNT_MISMATCH", "SIM_WELDED_ACROSS_UV_SEAM"), "至少一个 Sim_* 且 UV 完整",
+		"%d 块" % len(sims), "uv", sim_missing, sim_nodes)
+	sews = sum(len(v) for v in getattr(sim_data, "sewings", {}).values())
+	topo = ("SIM_NON_MANIFOLD_EDGE", "SIM_DEGENERATE_FACES", "SIM_OPEN_SEAM_WITHOUT_SEWING",
+		"SIM_NOT_TRIANGULATED", "SIM_INVALID_SEWING")
+	if sim_data is not None or any(i.code in topo for i in items):
+		category("代理拓扑与拆缝", topo, "流形网格，闭合筒保持焊接", "自动缝合 %d 对" % sews, "topology", nodes=sim_nodes)
+	pair_codes = ("RENDER_EXTRACT", "EMPTY_RENDER_MESH", "BINDING_CONFLICT", "SKM_EMPTY_BINDINGS",
+		"RENDER_MISSING_SIM_TARGET", "MISSING_EXPLICIT_SIM_TARGET", "UNPAIRED_RENDER_BLOCK",
+		"UNMATCHED_RENDER_BLOCKS", "UNUSED_SIM_BLOCKS", "INVALID_SKM_BLOCK", "INVALID_SKM_BUNDLE")
 	if skm_mode:
-		dyn_cnt = sum(1 for t in (bindings or {}).values() if t)
-		static_cnt = max(0, len(bindings or {}) - dyn_cnt)
-		actual_pair = u"动态 %d / 纯蒙皮 %d" % (dyn_cnt, static_cnt)
-		rule_pair = u"模式 B：面集目标有效且无共享点冲突"
+		dynamic = sum(bool(t) for t in (bindings or {}).values())
+		pair_actual = "动态 %d / 纯蒙皮 %d" % (dynamic, len(bindings or {}) - dynamic)
+		rule = "面集互斥且共享点驱动一致"
 	else:
-		actual_pair = u"渲染 %d 块 ↔ 模拟 %d 块" % (len(ren_entries), len(sim_entries))
-		rule_pair = u"模式 A：Render_<区块> 同名或父子匹配 Sim_<区块>"
-	if not ren_entries:
-		rows.append({
-			"status": "ERROR",
-			"item": u"渲染分区与配对",
-			"actual": u"0 个渲染网格",
-			"rule": rule_pair,
-			"advice": u"模式 A 需命名 Render_<区块>；模式 B 需在渲染高模建面集或检查选中范围。"
-		})
-	elif pair_codes:
-		worst = next((issue_map[c] for c in pair_codes if issue_status(issue_map[c]) == "ERROR"), issue_map[pair_codes[0]])
-		used_codes.update(pair_codes)
-		rows.append({
-			"status": issue_status(worst),
-			"item": u"渲染分区与配对",
-			"actual": actual_pair,
-			"rule": rule_pair,
-			"advice": getattr(worst, "message", u"核对渲染与模拟区块配对。")
-		})
-	else:
-		rows.append({
-			"status": "PASS",
-			"item": u"渲染分区与配对",
-			"actual": actual_pair,
-			"rule": rule_pair,
-			"advice": u"-"
-		})
+		pair_actual = "渲染 %d / 模拟 %d" % (len(renders), len(sims))
+		rule = "Render 与 Sim 同名或指定分区"
+	pair_error = "未找到渲染网格，请指定范围。" if not renders else (
+		"未能生成面集绑定。" if skm_mode and not bindings else "")
+	category("渲染分区与配对", pair_codes, rule, pair_actual, "binding", pair_error, [n for _, n in renders])
 
-	# 5. 蒙皮骨骼
 	if sim_data is not None:
 		sim_j = len(getattr(sim_data, "skin_joints", []) or [])
-		ren_j = len(getattr(ren_data, "skin_joints", []) or []) if ren_data else 0
-		skin_text = u"Sim %d 根" % sim_j if skm_mode else u"Sim %d / Render %d 根" % (sim_j, ren_j)
-		rows.append({
-			"status": "PASS" if sim_j > 0 else "WARN",
-			"item": u"蒙皮骨骼",
-			"actual": skin_text,
-			"rule": u"模拟网格建议单 skinCluster 绑定",
-			"advice": u"-" if sim_j > 0 else u"若需直读 UsdSkel 蒙皮，请为模拟网格绑定蒙皮；否则在 UE Dataflow 传递。"
-		})
-
-	# 6. 其余未归类的告警/错误逐条附在后面
-	for item in issues:
-		code = getattr(item, "code", "")
-		if code in used_codes:
-			continue
-		rows.append({
-			"status": issue_status(item),
-			"item": code or u"其他检查",
-			"actual": getattr(item, "message", ""),
-			"rule": u"UE 5.8 Interchange 规范",
-			"advice": u"按提示修复后重新扫描体检。"
-		})
+		ren_j = len(getattr(ren_data, "skin_joints", []) or [])
+		actual = "Sim %d 根" % sim_j if skm_mode else "Sim %d / Render %d 根" % (sim_j, ren_j)
+		add("PASS" if sim_j else "WARN", "蒙皮骨骼", actual, "模拟网格建议单 skinCluster",
+			"-" if sim_j else "请绑定模拟网格蒙皮，或在 UE Dataflow 中传递。", sim_nodes)
+	for i in items:
+		labels = {"MISSING_MAX_DISTANCE": "代理权重", "RENDER_NO_SKIN": "角色蒙皮",
+			"SKM_FINGERPRINT": "返修比对", "DUPLICATE_SKM_JOINT": "骨骼重名", "BUNDLE_INVALID": "数据提取", "DUPLICATE_USD_PRIM_PATH": "区块命名"}
+		add("ERROR" if i.severity == "ERROR" else "WARN", labels.get(i.code, i.code),
+			i.message, "UE 5.8 Interchange", "按提示检查并重新扫描。", i.components,
+			"weights" if i.code == "MISSING_MAX_DISTANCE" else "")
 	return rows
 
 
@@ -2269,76 +2703,24 @@ def create_preset_selection_set(set_name):
 		mc.undoInfo(closeChunk=True)
 
 
-def ensure_weight_color_set(nodes, color_set="MaxDistance", default_value=1.0):
-	"""为指定网格补齐顶点颜色权重层并开启视口顶点色显示（支持撤销）。"""
-	import maya.cmds as mc
-	import maya.api.OpenMaya as om2
-	val = _clamp01(default_value)
-	updated = []
-	mc.undoInfo(openChunk=True, chunkName="ZionClothEnsureColorSet")
+def _weight_tools():
 	try:
-		for node in nodes or ():
-			if not mc.objExists(node):
-				continue
-			existing = mc.polyColorSet(node, query=True, allColorSets=True) or []
-			if color_set not in existing:
-				mc.polyColorSet(node, create=True, colorSet=color_set, clamped=True, rpt="RGBA")
-				mc.polyColorSet(node, currentColorSet=True, colorSet=color_set)
-				sel = om2.MSelectionList()
-				sel.add(node)
-				dag = sel.getDagPath(0)
-				dag.extendToShape()
-				fn = om2.MFnMesh(dag)
-				num_v = fn.numVertices
-				colors = om2.MColorArray([om2.MColor((val, val, val, 1.0))] * num_v)
-				vids = om2.MIntArray(list(range(num_v)))
-				fn.setVertexColors(colors, vids)
-				updated.append(node.rsplit("|", 1)[-1])
-			else:
-				mc.polyColorSet(node, currentColorSet=True, colorSet=color_set)
-			for shp in mc.listRelatives(node, shapes=True, noIntermediate=True, fullPath=True) or []:
-				if mc.nodeType(shp) == "mesh":
-					mc.setAttr(shp + ".displayColors", 1)
-		return updated
-	finally:
-		mc.undoInfo(closeChunk=True)
+		from Rigging import ZionClothWeights
+	except ImportError:
+		import importlib.util
+		module_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "ZionClothWeights.py")
+		spec = importlib.util.spec_from_file_location("ZionClothWeights", module_path)
+		ZionClothWeights = importlib.util.module_from_spec(spec)
+		spec.loader.exec_module(ZionClothWeights)
+	return ZionClothWeights
+
+
+def ensure_weight_color_set(nodes, color_set="MaxDistance", default_value=1.0):
+	return _weight_tools().ensure_weight_color_set(nodes, color_set, default_value)
 
 
 def fill_selected_vertices_weight(value, color_set="MaxDistance"):
-	"""对当前视口选中的顶点写入指定权重值（0=固定，1=自由），并开启显示。"""
-	import maya.cmds as mc
-	import maya.api.OpenMaya as om2
-	val = _clamp01(value)
-	sel = mc.ls(selection=True, long=True) or []
-	verts = mc.polyListComponentConversion(sel, toVertex=True) if sel else []
-	verts = mc.ls(verts, flatten=True, long=True) or []
-	if not verts:
-		raise ValueError(u"请先在视口选中要赋权的网格或顶点。")
-	by_mesh = {}
-	for v in verts:
-		if ".vtx[" not in v:
-			continue
-		mesh_path, idx_part = v.split(".vtx[", 1)
-		by_mesh.setdefault(mesh_path, []).append(int(idx_part.rstrip("]")))
-	if not by_mesh:
-		raise ValueError(u"当前选择不包含有效的网格顶点。")
-	ensure_weight_color_set(list(by_mesh.keys()), color_set=color_set, default_value=1.0)
-	mc.undoInfo(openChunk=True, chunkName="ZionClothFillVertexWeight")
-	try:
-		total = 0
-		for mesh_path, indices in by_mesh.items():
-			msel = om2.MSelectionList()
-			msel.add(mesh_path)
-			dag = msel.getDagPath(0)
-			dag.extendToShape()
-			fn = om2.MFnMesh(dag)
-			colors = om2.MColorArray([om2.MColor((val, val, val, 1.0))] * len(indices))
-			vids = om2.MIntArray(indices)
-			fn.setVertexColors(colors, vids)
-			total += len(indices)
-		return total
-	finally:
-		mc.undoInfo(closeChunk=True)
+	return _weight_tools().fill_selected_vertices_weight(value, color_set)
 
 
 def ZionToolMain(dockable=False):

@@ -1,6 +1,9 @@
 # -*- coding: utf-8 -*-
 """角色分块布料面板 UI（沿用 ZionHairCardUI 视觉体系，仅依赖 Qt，不改 Maya 全局样式）。"""
 import os
+import sys
+from functools import partial
+
 from pathlib import Path
 
 try:
@@ -11,6 +14,19 @@ except ImportError:
 	from PySide2 import QtCore, QtGui, QtWidgets
 	from PySide2.QtCore import Qt
 	from shiboken2 import wrapInstance, isValid
+if __package__:
+	from . import ZionClothWorkspace as workspace, ZionClothProxy as proxy, ZionClothWeights as weights
+	from . import ZionClothMaterialUI as material_ui
+else:
+	# Some Maya launchers load the entry point directly from a file.
+	sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+	try:
+		import ZionClothWorkspace as workspace, ZionClothProxy as proxy, ZionClothWeights as weights
+		import ZionClothMaterialUI as material_ui
+	finally:
+		sys.path.pop(0)
+
+
 ACCENT = "#70d7c1"
 MUTED = "#9daab8"
 TEXT = "#e4eaf0"
@@ -21,7 +37,7 @@ WORKSPACE_CONTROL_NAME = "ZionChaosClothWorkspaceControl"
 _WINDOW_INSTANCE = globals().get("_WINDOW_INSTANCE")
 
 STYLE = """
-QWidget { color: #e0e6ed; font-size: 13px; }
+QWidget { font-family: "Microsoft YaHei UI", "Microsoft YaHei", sans-serif; color: #e0e6ed; font-size: 13px; }
 QDialog, QWidget#clothRoot, QWidget#clothBody, QWidget#clothPage, QScrollArea, QTabWidget::pane { background: #20242b; }
 QFrame#clothHeader, QFrame#clothFooter { background: #272c34; }
 QFrame#clothHeader { border-bottom: 1px solid #383e48; }
@@ -381,7 +397,7 @@ class ModeCard(QtWidgets.QPushButton):
 		self.setAccessibleDescription(subtitle)
 		self.art = icon(icon_name, color, 28)
 		self.caption = subtitle
-		self.setFixedHeight(88)
+		self.setStyleSheet("min-height: 78px; max-height: 78px;")
 		self.setSizePolicy(QtWidgets.QSizePolicy.Ignored, QtWidgets.QSizePolicy.Fixed)
 		self.setCursor(Qt.PointingHandCursor)
 
@@ -431,7 +447,10 @@ class SimBlockDelegate(QtWidgets.QStyledItemDelegate):
 			font.setBold(y == 5)
 			p.setFont(font)
 			p.setPen(QtGui.QColor(color))
-			p.drawText(rect.adjusted(10, y, -8, 0), Qt.AlignLeft | Qt.AlignTop, str(index.data(role) or ""))
+			p.drawText(rect.adjusted(10, y, -17, 0), Qt.AlignLeft | Qt.AlignTop, str(index.data(role) or ""))
+		p.setPen(Qt.NoPen)
+		p.setBrush(QtGui.QColor(index.data(Qt.UserRole + 2) or MUTED))
+		p.drawEllipse(QtCore.QPoint(rect.right() - 10, rect.top() + 14), 4, 4)
 		p.restore()
 
 
@@ -445,7 +464,7 @@ def _maya_main_window():
 
 
 class ZionChaosClothWindow(QtWidgets.QDialog):
-	"""Zion 角色分块布料主面板（3 分页工作流 + 左侧代理导览 + 自适应停靠）。"""
+	"""Zion 角色分块布料主面板（4 分页工作流 + 左侧代理导览 + 自适应停靠）。"""
 
 	def __init__(self, exporter_mod, parent=None, auto_scan=True):
 		super().__init__(parent)
@@ -453,7 +472,7 @@ class ZionChaosClothWindow(QtWidgets.QDialog):
 		self.setObjectName("clothRoot")
 		self.setWindowTitle(u"Zion 分块布料工具  ·  Chaos Cloth USD (UE 5.8)")
 		self.setMinimumSize(400, 480)
-		self.resize(920, 740)
+		self.resize(1010, 815)
 		self.setWindowFlag(Qt.WindowContextHelpButtonHint, False)
 		self.setWindowFlag(Qt.WindowCloseButtonHint, True)
 		self.setWindowFlag(Qt.WindowMinimizeButtonHint, True)
@@ -463,12 +482,24 @@ class ZionChaosClothWindow(QtWidgets.QDialog):
 		self._suggested = {"ca": "CA_Hero_ClothPart", "skm": "SK_Hero_ClothPart"}
 		self._available_targets = []
 		self._scan_cache = None
-		self._sim_wire_mode = False
-		self._vcolor_preview = False
+		self._scope = {}
+		self._report = {}
+		self._drafts = {}
+		self._editing = ""
+		self._active = ""
+		self._previous_pair = ""
+		self._view = workspace.ViewState()
+		self._jobs = []
+		self._callbacks = []
+		self._refreshing = False
+		self._loading = False
+		self._healthy = False
+		self._asset_name = ""
+		self._pinned_ids = {}
 
 		self._build_ui()
 		if auto_scan:
-			self._safe_initial_scan()
+			self._open_scene()
 
 	def _mc(self):
 		import maya.cmds as mc
@@ -504,8 +535,8 @@ class ZionChaosClothWindow(QtWidgets.QDialog):
 
 		self.mode_prompt = label(u"模式")
 		self.cmb_mode = QtWidgets.QComboBox()
-		self.cmb_mode.addItem(u"模式 A · 独立 CA", False)
-		self.cmb_mode.addItem(u"模式 B · 仅模拟 CA + SKM", True)
+		self.cmb_mode.addItem(u"A · 独立布料资产", False)
+		self.cmb_mode.addItem(u"B · 角色模型局部布料", True)
 		self.cmb_mode.setMaximumWidth(210)
 		self.cmb_mode.currentIndexChanged.connect(lambda idx: self._set_mode(bool(self.cmb_mode.itemData(idx))))
 
@@ -536,18 +567,39 @@ class ZionChaosClothWindow(QtWidgets.QDialog):
 		bar.addWidget(self.btn_guide)
 		bar.addWidget(self.btn_dock)
 		root.addWidget(header)
+		asset = QtWidgets.QHBoxLayout()
+		asset.setContentsMargins(13, 6, 13, 0)
+		asset.setSpacing(5)
+		self.lbl_asset = label("选择角色组或自动识别", "count")
+		self.lbl_asset.setSizePolicy(QtWidgets.QSizePolicy.Ignored, QtWidgets.QSizePolicy.Preferred)
+		asset.addWidget(self.lbl_asset, 1)
+		for title, fun, tip in (
+				("选角色组", self._choose_root, "使用选中的角色组及所有 LOD0 子网格"),
+				("追加", self._append_nodes, "追加组外代理或模型到锁定的范围"),
+				("自动", self._auto_scope, "解除锁定，重新识别场景"),
+				("记住配置", self._save_config, "随场景保存当前范围、模式、命名和路径")):
+			b = QtWidgets.QPushButton(title)
+			b.setToolTip(tip)
+			b.clicked.connect(fun)
+			asset.addWidget(b)
+		root.addLayout(asset)
 
-		# 2. Body: 左侧代理栏 + 右侧 3 分页
+		# 2. Body: 左侧代理栏 + 右侧 4 分页
 		self.work_lay = QtWidgets.QHBoxLayout()
 		self.work_lay.setContentsMargins(12, 12, 12, 10)
 		self.work_lay.setSpacing(13)
 		self.rail = scroll(self._build_sim_rail())
+		self.rail.widget().setMinimumWidth(0)
 		self.work_lay.addWidget(self.rail)
 
 		self.tabs = Tabs()
+		self.tabs.addTab(self._build_creation_page(), "代理制作")
 		self.tabs.addTab(scroll(self._build_tab_binding()), u"分区绑定")
-		self.tabs.addTab(scroll(self._build_tab_weights()), u"选区与权重")
-		self.tabs.addTab(self._build_tab_export(), u"体检与导出")
+		self.materials = material_ui.MaterialEditor(self, workspace)
+		self.material_tab = self.tabs.addTab(scroll(self.materials), "物理材质")
+		self.weight_tab = self.tabs.addTab(scroll(weights.build_page(self)), "权重绘制")
+		self.export_tab = self.tabs.addTab(self._build_tab_export(), "体检导出")
+		self.tabs.currentChanged.connect(self._tab_changed)
 		self.work_lay.addWidget(self.tabs, 1)
 		root.addLayout(self.work_lay, 1)
 
@@ -564,7 +616,7 @@ class ZionChaosClothWindow(QtWidgets.QDialog):
 		self.prog_health.setValue(0)
 		self.prog_health.setFixedHeight(6)
 		f.addLayout(row(self.lbl_hud_stats, (self.prog_health, 1), spacing=14))
-		self.lbl_status = label(u"先在「分区绑定」选择模式并扫描场景；确认面集或区块配对后即可导出。", wrap=True)
+		self.lbl_status = label("选择角色组，创建模拟代理或接入已有网格。", wrap=True)
 		self.lbl_status.setTextFormat(Qt.PlainText)
 		self.lbl_status.setTextInteractionFlags(Qt.TextSelectableByMouse)
 		f.addWidget(self.lbl_status)
@@ -579,6 +631,33 @@ class ZionChaosClothWindow(QtWidgets.QDialog):
 
 		self._set_mode(False, rescan=False)
 		self._arrange_workspace()
+
+	def _build_creation_page(self):
+		host = QtWidgets.QWidget()
+		host.setObjectName("clothBody")
+		layout = QtWidgets.QVBoxLayout(host)
+		layout.setContentsMargins(0, 6, 0, 0)
+		self.start_box = QtWidgets.QGroupBox("准备角色资产")
+		intro = QtWidgets.QVBoxLayout(self.start_box)
+		self.start_info = label("选择已绑定角色的根组，或直接选择高模上的布料区域。", "count", True)
+		intro.addWidget(self.start_info)
+		start = QtWidgets.QPushButton("使用所选角色开始局部布料")
+		start.setToolTip("锁定角色范围并切换到模式 B，保留角色完整高模。")
+		start.clicked.connect(self._start_character)
+		intro.addWidget(start)
+		layout.addWidget(self.start_box)
+		layout.addWidget(proxy.build_page(self), 1)
+		return host
+
+	def _start_character(self):
+		try:
+			scope = workspace.capture_scope(True)
+			self._set_mode(True, rescan=False)
+			self._set_scope(scope)
+			if self._scan_cache and self._scan_cache["render_entries"]:
+				self._set_status("角色范围已锁定。在高模选面，输入区块名，再点「从选中面创建」。")
+		except Exception as exc:
+			self._set_status(str(exc), "warn")
 
 	def _build_sim_rail(self):
 		pane = QtWidgets.QFrame()
@@ -595,19 +674,32 @@ class ZionChaosClothWindow(QtWidgets.QDialog):
 			b.clicked.connect(slot)
 			return b
 
-		self.btn_rename_sim = rail_btn("add", u"将当前选中网格规范命名为 Sim_<区块名>", self._on_rename_selected_to_sim)
+		self.btn_rename_sim = rail_btn("add", "新建或接入代理", lambda: self._goto(0))
 		self.btn_rail_refresh = rail_btn("refresh", u"重新扫描场景", self.on_scan)
 		lay.addLayout(row(label(u"模拟代理 (Sim_*)", "section"), 1, self.btn_rename_sim, self.btn_rail_refresh, spacing=2))
 
 		self.lst_sims = QtWidgets.QListWidget()
-		self.lst_sims.setMinimumHeight(140)
+		self.lst_sims.setMinimumHeight(116)
+		self.lst_sims.setSizePolicy(QtWidgets.QSizePolicy.Ignored, QtWidgets.QSizePolicy.Expanding)
 		self.lst_sims.setMouseTracking(True)
 		self.lst_sims.setItemDelegate(SimBlockDelegate(self.lst_sims))
 		self.lst_sims.setVerticalScrollMode(QtWidgets.QAbstractItemView.ScrollPerPixel)
 		self.lst_sims.setToolTip(u"单击在视口选中对应 Sim_* 代理，双击居中聚焦。")
+		self.lst_sims.currentItemChanged.connect(self._active_changed)
 		self.lst_sims.itemClicked.connect(self._on_sim_item_clicked)
 		self.lst_sims.itemDoubleClicked.connect(self._on_sim_item_double_clicked)
 		lay.addWidget(self.lst_sims, 1)
+		self.lbl_block = label("选择代理查看关联面集和权重", "count", True)
+		lay.addWidget(self.lbl_block)
+		actions = []
+		for title, fun in (
+				("当前隔离", self._isolate), ("关联高模", self._select_related),
+				("显示 / 隐藏", self._toggle_visible), ("锁定 / 解锁", self._toggle_lock),
+				("同步改名", self._on_rename_selected_to_sim), ("查看权重", lambda: self._goto(self.weight_tab))):
+			b = QtWidgets.QPushButton(title)
+			b.clicked.connect(fun)
+			actions.append(b)
+		lay.addLayout(grid(actions))
 
 		lay.addSpacing(4)
 		lay.addWidget(label(u"视口快捷", "section"))
@@ -632,33 +724,64 @@ class ZionChaosClothWindow(QtWidgets.QDialog):
 			self.btn_vp_ren, self.btn_vp_wire,
 			self.btn_vp_vcol, self.btn_vp_sel,
 		]))
+		self.btn_partition = QtWidgets.QPushButton("分区着色")
+		self.btn_partition.clicked.connect(self._show_partitions)
+		self.btn_ghost = QtWidgets.QPushButton("半透明贴合")
+		self.btn_ghost.clicked.connect(self._ghost)
+		lay.addLayout(grid([self.btn_partition, self.btn_ghost]))
+		self.lbl_legend = label("灰色为纯蒙皮，红色为冲突。", wrap=True)
+		lay.addWidget(self.lbl_legend)
+		self.btn_restore = QtWidgets.QPushButton("恢复原显示")
+		self.btn_restore.clicked.connect(self._restore_view)
+		lay.addWidget(self.btn_restore)
 		return pane
 
 	def _build_tab_binding(self):
 		w, lay = page()
 		mode_group = QtWidgets.QGroupBox(u"工作模式选择")
 		mg_lay = QtWidgets.QVBoxLayout(mode_group)
-		self.card_mode_a = ModeCard("standalone", u"模式 A · 独立 CA", u"渲染与模拟同写 USD · 另出 *_NonCloth.fbx")
-		self.card_mode_b = ModeCard("simonly", u"模式 B · 仅模拟 CA + SKM", u"高模留 SKM · 面集分区不占 UV/材质槽")
+		self.card_mode_a = ModeCard("standalone", u"A · 独立布料资产", u"高模独立 · CA 含渲染网格")
+		self.card_mode_b = ModeCard("simonly", u"B · 角色模型局部布料", u"高模留 SKM · 面集驱动")
 		self.card_mode_a.clicked.connect(lambda: self._set_mode(False))
 		self.card_mode_b.clicked.connect(lambda: self._set_mode(True))
 		mg_lay.addLayout(row(self.card_mode_a, self.card_mode_b, spacing=10))
 
-		self.chk_only_selected = QtWidgets.QCheckBox(u"仅扫描当前选中网格")
-		self.chk_alias_maxdist = QtWidgets.QCheckBox(u"自动映射标准权重名 (SimMask → MaxDistance)")
+		self.chk_only_selected = QtWidgets.QCheckBox("锁定所选模型")
+		self.chk_alias_maxdist = QtWidgets.QCheckBox("SimMask → MaxDistance")
 		self.chk_alias_maxdist.setChecked(True)
-		self.chk_only_selected.toggled.connect(lambda _: self.on_scan())
+		self.chk_only_selected.setToolTip("固定使用此刻选择的模型及子网格。此后选面、绘权重不会改变交付范围。")
+		self.chk_only_selected.toggled.connect(self._lock_scope)
 		self.chk_alias_maxdist.toggled.connect(lambda _: self.on_scan())
-		mg_lay.addLayout(row(self.chk_only_selected, self.chk_alias_maxdist, 1, spacing=14))
+		self.chk_export_pins = QtWidgets.QCheckBox("导出 Pin_* 点选集")
+		self.chk_export_pins.setToolTip("固定点已由 MaxDistance 权重图表达。勾选后额外导出 Pin_* 点选集，仅用于 UE 中选点，会增加下拉选项。")
+		self.chk_export_pins.toggled.connect(lambda _: self.on_scan())
+		mg_lay.addLayout(row(self.chk_only_selected, self.chk_alias_maxdist, 1))
+		mg_lay.addWidget(self.chk_export_pins)
 		lay.addWidget(mode_group)
 
 		# 模式 B 专用：渲染面集驱动绑定
 		self.grp_skm_binding = QtWidgets.QGroupBox(u"渲染面集驱动绑定（模式 B）")
 		b_lay = QtWidgets.QVBoxLayout(self.grp_skm_binding)
 
-		self.btn_new_faceset = QtWidgets.QPushButton(u"由选中面新建面集")
-		self.btn_new_faceset.setProperty("tone", "primary")
-		self.btn_sel_faceset = QtWidgets.QPushButton(u"视口选中面集")
+		self.quick_targets = QtWidgets.QListWidget()
+		self.quick_targets.setSelectionMode(QtWidgets.QAbstractItemView.SingleSelection)
+		self.quick_targets.setMaximumHeight(94)
+		self.quick_targets.setMinimumHeight(64)
+		self.quick_targets.setFlow(QtWidgets.QListView.LeftToRight)
+		self.quick_targets.setWrapping(True)
+		self.quick_targets.setResizeMode(QtWidgets.QListView.Adjust)
+		self.quick_targets.setSpacing(3)
+		b_lay.addWidget(label("在高模选面，点选一个代理，然后直接绑定。", wrap=True))
+		b_lay.addWidget(self.quick_targets)
+		self.btn_direct = QtWidgets.QPushButton("选中面绑定到代理")
+		self.btn_direct.setProperty("tone", "primary")
+		self.btn_direct.clicked.connect(lambda: self._bind_selected(False))
+		self.btn_static = QtWidgets.QPushButton("选中面设为纯蒙皮")
+		self.btn_static.clicked.connect(lambda: self._bind_selected(True))
+		b_lay.addLayout(row(self.btn_direct, self.btn_static))
+		self.btn_new_faceset = QtWidgets.QPushButton("新建面集")
+		self.btn_new_faceset.setToolTip("仅建面集，稍后指定驱动")
+		self.btn_sel_faceset = QtWidgets.QPushButton("选中面集")
 		self.btn_del_faceset = QtWidgets.QPushButton(u"删除面集")
 		self.btn_new_faceset.clicked.connect(self._on_create_quick_face_set)
 		self.btn_sel_faceset.clicked.connect(self._on_select_current_face_set)
@@ -676,16 +799,26 @@ class ZionChaosClothWindow(QtWidgets.QDialog):
 		self.tbl_face_sets.setMinimumHeight(140)
 		self.tbl_face_sets.itemSelectionChanged.connect(self._on_face_set_table_selected)
 		b_lay.addWidget(self.tbl_face_sets)
+		buttons = []
+		for title, action in (("添加选中面", "add"), ("移除选中面", "remove"), ("替换成员", "replace")):
+			b = QtWidgets.QPushButton(title)
+			b.clicked.connect(partial(self._edit_members, action))
+			buttons.append(b)
+		b_lay.addLayout(row(*buttons))
+		self.btn_discard = QtWidgets.QPushButton("放弃当前草稿")
+		self.btn_discard.clicked.connect(self._discard_draft)
 
 		self.cmb_face_set = QtWidgets.QComboBox()
 		self.cmb_face_set.currentTextChanged.connect(self._show_binding)
 		self.le_sim_targets = QtWidgets.QLineEdit()
-		self.le_sim_targets.setPlaceholderText(u"模拟区块名，如 Cape 或 Front,Back；留空写入即纯蒙皮")
-		self.le_sim_targets.textChanged.connect(lambda _: self.lbl_binding_state.setText(u"尚未写入 · 请点「写入绑定」或「设为纯蒙皮」"))
-		b_lay.addLayout(row(label(u"当前面集"), (self.cmb_face_set, 1), label(u"目标"), (self.le_sim_targets, 2)))
+		self.le_sim_targets.setPlaceholderText(u"模拟区块名，如 Cape，留空写入即纯蒙皮")
+		self.le_sim_targets.textChanged.connect(self._draft_changed)
+		self.cmb_face_set.setSizePolicy(QtWidgets.QSizePolicy.Ignored, QtWidgets.QSizePolicy.Fixed)
+		b_lay.addLayout(row(label("面集"), (self.cmb_face_set, 1), label("目标"), (self.le_sim_targets, 2)))
 
 		self.cmb_sim_target = QtWidgets.QComboBox()
-		self.btn_add_target = QtWidgets.QPushButton(u"添加目标")
+		self.cmb_sim_target.setSizePolicy(QtWidgets.QSizePolicy.Ignored, QtWidgets.QSizePolicy.Fixed)
+		self.btn_add_target = QtWidgets.QPushButton(u"指定目标")
 		self.btn_add_target.clicked.connect(self._on_append_target)
 		self.btn_save_binding = QtWidgets.QPushButton(u"写入绑定")
 		self.btn_save_binding.setProperty("tone", "primary")
@@ -695,16 +828,17 @@ class ZionChaosClothWindow(QtWidgets.QDialog):
 		self.btn_remove_binding = QtWidgets.QPushButton(u"取消绑定")
 		self.btn_remove_binding.setToolTip(u"移除面集上的显式属性，恢复网格同名/父子默认规则。")
 		self.btn_remove_binding.clicked.connect(lambda: self._on_update_binding(mode="remove"))
-		b_lay.addLayout(row(self.cmb_sim_target, self.btn_add_target, 1, self.btn_save_binding, self.btn_static_binding, self.btn_remove_binding))
+		b_lay.addLayout(row((self.cmb_sim_target, 1), self.btn_add_target, self.btn_discard))
+		b_lay.addLayout(row(self.btn_save_binding, self.btn_static_binding, self.btn_remove_binding))
 
-		self.lbl_binding_state = label(u"请先扫描场景或创建面集。")
+		self.lbl_binding_state = label("请先扫描场景或创建面集。", wrap=True)
 		b_lay.addWidget(self.lbl_binding_state)
 		lay.addWidget(self.grp_skm_binding)
 
 		# 模式 A 专用：网格自动配对清单
 		self.grp_standalone_pairs = QtWidgets.QGroupBox(u"网格区块自动配对清单（模式 A）")
 		sa_lay = QtWidgets.QVBoxLayout(self.grp_standalone_pairs)
-		sa_lay.addWidget(label(u"命名规范：Render_<区块> 自动匹配 Sim_<区块>（1:N 时代理命名为 Sim_<区块>__<子部位>）。", wrap=True))
+		sa_lay.addWidget(label(u"命名规范：Render_<区块> 自动匹配 Sim_<区块>。", wrap=True))
 		self.tbl_standalone_pairs = QtWidgets.QTableWidget(0, 3)
 		self.tbl_standalone_pairs.setHorizontalHeaderLabels([u"渲染区块 (Render_*)", u"配对模拟代理 (Sim_*)", u"状态"])
 		self.tbl_standalone_pairs.verticalHeader().hide()
@@ -714,47 +848,6 @@ class ZionChaosClothWindow(QtWidgets.QDialog):
 		self.tbl_standalone_pairs.setMinimumHeight(140)
 		sa_lay.addWidget(self.tbl_standalone_pairs)
 		lay.addWidget(self.grp_standalone_pairs)
-		lay.addStretch(1)
-		return w
-
-	def _build_tab_weights(self):
-		w, lay = page()
-		sel_group = QtWidgets.QGroupBox(u"局部预置选区（Pin_* / Sel_* / Chaos_*）")
-		s_lay = QtWidgets.QVBoxLayout(sel_group)
-		s_lay.addWidget(label(u"用于把固定边（如 Pin_Waist）或局部点/面带入 UE WeightMap 笔刷下拉框一键隔离或填 0。", wrap=True))
-		self.lst_selections = QtWidgets.QListWidget()
-		self.lst_selections.setMinimumHeight(115)
-		self.lst_selections.setAlternatingRowColors(True)
-		self.lst_selections.itemClicked.connect(self._on_selection_set_clicked)
-		s_lay.addWidget(self.lst_selections)
-		self.btn_new_pin = QtWidgets.QPushButton(u"由选中点/面新建 Pin_* 选区")
-		self.btn_new_pin.setProperty("tone", "primary")
-		self.btn_del_pin = QtWidgets.QPushButton(u"删除选区")
-		self.btn_new_pin.clicked.connect(self._on_create_pin_set)
-		self.btn_del_pin.clicked.connect(self._on_delete_pin_set)
-		s_lay.addLayout(row(self.btn_new_pin, self.btn_del_pin, 1))
-		lay.addWidget(sel_group)
-
-		w_group = QtWidgets.QGroupBox(u"Maya 顶点颜色权重（读取 R 通道 → UE WeightMap）")
-		w_lay = QtWidgets.QVBoxLayout(w_group)
-		w_lay.addWidget(label(u"推荐颜色层命名 MaxDistance（或保留 SimMask 自动映射）；黑(0)=固定不动，白(1)=最大自由摆动。", wrap=True))
-		self.lst_color_sets = QtWidgets.QListWidget()
-		self.lst_color_sets.setMinimumHeight(90)
-		self.lst_color_sets.setAlternatingRowColors(True)
-		w_lay.addWidget(self.lst_color_sets)
-
-		self.btn_ensure_maxdist = QtWidgets.QPushButton(u"补齐 MaxDistance 层")
-		self.btn_fill_zero = QtWidgets.QPushButton(u"选中点填 0 (固定)")
-		self.btn_fill_one = QtWidgets.QPushButton(u"选中点填 1 (自由)")
-		self.btn_paint_vcol = QtWidgets.QPushButton(u"打开顶点色笔刷")
-		self.btn_paint_vcol.setProperty("tone", "primary")
-
-		self.btn_ensure_maxdist.clicked.connect(self._on_ensure_max_distance)
-		self.btn_fill_zero.clicked.connect(lambda: self._on_fill_weight(0.0))
-		self.btn_fill_one.clicked.connect(lambda: self._on_fill_weight(1.0))
-		self.btn_paint_vcol.clicked.connect(self._on_open_paint_vertex_color)
-		w_lay.addLayout(grid([self.btn_ensure_maxdist, self.btn_paint_vcol, self.btn_fill_zero, self.btn_fill_one]))
-		lay.addWidget(w_group)
 		lay.addStretch(1)
 		return w
 
@@ -779,23 +872,38 @@ class ZionChaosClothWindow(QtWidgets.QDialog):
 		self.fbx_row_widget = QtWidgets.QWidget()
 		fbx_l = QtWidgets.QHBoxLayout(self.fbx_row_widget)
 		fbx_l.setContentsMargins(0, 0, 0, 0)
-		self.chk_export_fbx = QtWidgets.QCheckBox(u"同时导出带面集的 SKM FBX")
+		self.chk_export_fbx = QtWidgets.QCheckBox("同时导出 SKM FBX")
 		self.chk_export_fbx.setChecked(True)
 		self.chk_export_fbx.setToolTip(u"按项目命名导出带 ZionCloth_ 面集的 SKM FBX；若仅更新模拟权重，可取消勾选只导 USD。")
 		self.chk_export_fbx.toggled.connect(lambda _: self._refresh_export_button())
-		self.lbl_fbx_preview = label(u"FBX: SK_Hero_ClothPart.fbx", "count")
+		self.lbl_fbx_preview = label("FBX", "count", True)
 		fbx_l.addWidget(self.chk_export_fbx)
 		fbx_l.addWidget(self.lbl_fbx_preview, 1)
 		o_lay.addWidget(self.fbx_row_widget)
 
-		self.lbl_export_summary = label(u"点击下方「重新扫描体检」查看场景区块、缝合对与面数摘要。", wrap=True)
-		fold(o_lay, u"场景摘要与导出明细", self.lbl_export_summary)
+		self.lbl_export_summary = label("请重新扫描体检。", wrap=True)
+		o_lay.addWidget(self.lbl_export_summary)
+		self.lbl_repair = label("", "count", True)
+		o_lay.addWidget(self.lbl_repair)
+		self.btn_delivery = QtWidgets.QPushButton("查看导出对象")
+		self.btn_delivery.clicked.connect(self._select_delivery)
+		self.btn_auto_export = QtWidgets.QPushButton("按上次交付判断返修")
+		self.btn_auto_export.clicked.connect(self._recommend_export)
+		o_lay.addLayout(row(self.btn_delivery, self.btn_auto_export))
 		lay.addWidget(out_group)
 
 		self.lbl_report_summary = label(u"导出前将自动核对拓扑、UV、蒙皮与区块绑定。", wrap=True)
 		lay.addLayout(row(label(u"UE 5.8 规范体检", "section"), (self.lbl_report_summary, 1), spacing=14))
 		self.tbl_report = CheckReport()
 		lay.addWidget(self.tbl_report, 1)
+		self.tbl_report.cellDoubleClicked.connect(lambda r, c: self._locate(r))
+		self.btn_locate = QtWidgets.QPushButton("定位选中问题")
+		self.btn_locate.clicked.connect(lambda: self._locate(self.tbl_report.currentRow()))
+		self.btn_fix = QtWidgets.QPushButton("前往修复")
+		self.btn_fix.clicked.connect(self._repair)
+		b_preview = QtWidgets.QPushButton("高亮冲突")
+		b_preview.clicked.connect(self._show_partitions)
+		lay.addLayout(row(self.btn_locate, self.btn_fix, b_preview))
 
 		self.txt_raw_log = QtWidgets.QPlainTextEdit()
 		self.txt_raw_log.setReadOnly(True)
@@ -823,12 +931,20 @@ class ZionChaosClothWindow(QtWidgets.QDialog):
 
 	def _arrange_workspace(self, *_):
 		compact = self.width() < 840
+		self._display_asset()
+		self.cmb_mode.blockSignals(True)
+		self.cmb_mode.setItemText(0, "A · 独立 CA" if compact else "A · 独立布料资产")
+		self.cmb_mode.setItemText(1, "B · 局部布料" if compact else "B · 角色模型局部布料")
+		self.cmb_mode.blockSignals(False)
 		drawer = compact and self.btn_drawer.isChecked()
 		for w in (self.logo, self.brand, self.mode_prompt, self.header_space):
 			w.setVisible(not compact)
 		self.btn_drawer.setVisible(compact)
 		self.btn_drawer.setText(u"返回" if drawer else u"代理")
 		self.btn_dock.setText("" if compact else u"停靠")
+		self.btn_guide.setText("" if compact else "速查卡")
+		self.cmb_mode.setMinimumWidth(60)
+		self.cmb_mode.setSizePolicy(QtWidgets.QSizePolicy.Ignored if compact else QtWidgets.QSizePolicy.Preferred, QtWidgets.QSizePolicy.Fixed)
 		self.cmb_mode.setMaximumWidth(16777215 if compact else 210)
 		self.rail.setMaximumWidth(16777215 if compact else 248)
 		self.rail.setMinimumWidth(0 if compact else 248)
@@ -858,176 +974,418 @@ class ZionChaosClothWindow(QtWidgets.QDialog):
 
 	def _refresh_export_button(self):
 		if self._skm_mode:
-			self.btn_export.setText(u"一键导出 USD + SKM FBX" if self.chk_export_fbx.isChecked() else u"仅导出 OpenUSD (.usd / .usda)")
+			self.btn_export.setText(u"一键导出 USD + SKM FBX" if self.chk_export_fbx.isChecked() else "仅导出 OpenUSD")
 		else:
-			self.btn_export.setText(u"一键导出 OpenUSD (.usd / .usda)")
+			self.btn_export.setText("一键导出 OpenUSD")
 
 	# ------------------------------------------------------------------
 	# 扫描与状态刷新
 	# ------------------------------------------------------------------
 
-	def _safe_initial_scan(self):
-		if not self._has_maya():
-			return
+	def _open_scene(self, *_):
+		self._loading = True
+		self._drafts.clear()
+		self._editing = ""
+		self._active = ""
+		self.le_usd_path.clear()
+		self.le_root_name.clear()
+		self._scope = {}
+		self._scan_cache = None
+		self._report = {}
+		self._previous_pair = ""
+		self._pinned_ids = {}
+		self._suggested = {"ca": "CA_Hero_ClothPart", "skm": "SK_Hero_ClothPart"}
 		try:
-			self.on_scan()
+			if self._has_maya():
+				config = workspace.configuration()
+				self._scope = config.get("scope", {})
+				self._pinned_ids = config.get("ids", {})
+				self._previous_pair = config.get("pair", "")
+				self._set_mode(config.get("skm", False), rescan=False)
+				self.le_root_name.setText(config.get("ca", ""))
+				self.le_usd_path.setText(config.get("path", ""))
+				self.chk_alias_maxdist.blockSignals(True)
+				self.chk_alias_maxdist.setChecked(config.get("alias", True))
+				self.chk_alias_maxdist.blockSignals(False)
+				self.chk_export_fbx.setChecked(True)
+				self._sync_scope()
+				self._watch_scene()
 		except Exception as exc:
-			self._set_status(u"初始化扫描跳过：%s" % exc, state="warn")
+			self._set_status(str(exc), "err")
+			return
+		finally:
+			self._loading = False
+		self._safe_initial_scan()
+
+	def _watch_scene(self):
+		mc = self._mc()
+		if self._callbacks or not hasattr(mc, "scriptJob") or mc.about(batch=True):
+			return
+		import maya.api.OpenMaya as om
+		for event, handler in (
+			(om.MSceneMessage.kBeforeSave, self._before_scene_change),
+			(om.MSceneMessage.kBeforeNew, self._before_scene_change),
+			(om.MSceneMessage.kBeforeOpen, self._before_scene_change),
+			(om.MSceneMessage.kAfterOpen, self._open_scene),
+			(om.MSceneMessage.kAfterNew, self._open_scene)):
+			self._callbacks.append(om.MSceneMessage.addCallback(event, handler))
+		for event in ("Undo", "Redo"):
+			self._jobs.append(mc.scriptJob(event=[event, self._deferred_refresh], protected=True))
+
+	def _deferred_refresh(self):
+		if not self._refreshing and isValid(self):
+			self._health("dirty")
+			QtCore.QTimer.singleShot(0, lambda: isValid(self) and self._refresh_after_edit())
+
+	def _before_scene_change(self, *_):
+		if isValid(self):
+			self._restore_view()
+
+	def _save_config(self, *_):
+		try:
+			workspace.configuration(dict(version=2, scope=self._scope, ids=self._pinned_ids, pair=self._previous_pair,
+				skm=self._skm_mode, ca=self.le_root_name.text().strip(), path=self.le_usd_path.text().strip(),
+				alias=self.chk_alias_maxdist.isChecked()))
+			self._set_status("配置已写入场景，请保存 Maya 文件。")
+			return True
+		except Exception as exc:
+			self._set_status("未能记录场景配置 · %s" % exc, "err")
+			return False
+
+	def _sync_scope(self):
+		self.chk_only_selected.blockSignals(True)
+		self.chk_only_selected.setChecked(bool(self._scope.get("nodes")) and not self._scope.get("root"))
+		self.chk_only_selected.blockSignals(False)
+
+	def _set_scope(self, scope):
+		if self._drafts and self._scope != scope:
+			self._sync_scope()
+			self._set_status("切换范围前，请先写入或放弃面集草稿。", "warn")
+			return
+		self._restore_view()
+		if self._scope != scope:
+			self._pinned_ids = {}
+			self.le_usd_path.clear()
+			self._previous_pair = ""
+			self.le_root_name.clear()
+			self.chk_export_fbx.setChecked(True)
+		self._scope = scope
+		self._sync_scope()
+		self._active = ""
+		self.on_scan()
+
+	def _choose_root(self):
+		try:
+			self._set_scope(workspace.capture_scope(True))
+		except Exception as exc:
+			self._set_status(str(exc), "err")
+
+	def _append_nodes(self):
+		try:
+			selection = workspace.capture_scope(False)["nodes"]
+			scope = dict(self._scope)
+			if not scope and self._scan_cache:
+				scope["root"] = self._scan_cache.get("root") or ""
+				if not scope["root"]:
+					raise ValueError("请先锁定所选模型或选择一个角色组。")
+				scope["nodes"] = [n for _, n in self._scan_cache["sim_entries"] if not workspace.in_scope(n, scope)]
+			scope["nodes"] = list(dict.fromkeys(scope.get("nodes", []) + selection))
+			self._set_scope(scope)
+		except Exception as exc:
+			self._set_status(str(exc), "err")
+
+	def _auto_scope(self):
+		self._set_scope({})
+
+	def _lock_scope(self, checked):
+		try:
+			self._set_scope(workspace.capture_scope(False) if checked else {})
+		except Exception as exc:
+			self._sync_scope()
+			self._set_status(str(exc), "err")
+
+	def _resolve_pins(self):
+		# Keep renamed nodes pinned through undo/redo. A missing pinned node must never become a full scan.
+		mc = self._mc()
+		if not self._scope:
+			return
+		live = {}
+		def resolve(path):
+			uid = self._pinned_ids.get(path)
+			if uid:
+				matches = mc.ls(uid, long=True) or []
+				if len(matches) == 1:
+					path = matches[0]
+				elif mc.objExists(path):
+					raise ValueError("锁定路径上的模型已被替换，请重新指定范围。")
+			else:
+				uid = (mc.ls(path, uuid=True) or [""])[0]
+			if uid:
+				live[path] = uid
+			return path
+		if self._scope.get("root"):
+			self._scope["root"] = resolve(self._scope["root"])
+		self._scope["nodes"] = [resolve(n) for n in self._scope.get("nodes", [])]
+		self._pinned_ids = live
+
+	def _effective_scope(self):
+		if self._scope:
+			return self._scope
+		root = (self._scan_cache or {}).get("root")
+		return {"root": root} if root else {}
+
+	def _goto(self, index):
+		self.btn_drawer.setChecked(False)
+		self.tabs.setCurrentIndex(index)
+
+	def _display_asset(self):
+		if not self._scan_cache:
+			return
+		name = self._asset_name
+		if self.width() >= 840:
+			name += "   ·   高模 %d   代理 %d" % (len(self._scan_cache["render_entries"]), len(self._scan_cache["sim_entries"]))
+		self.lbl_asset.setText(name)
+
+	def _tab_changed(self, index):
+		if index != 0 and getattr(self, "_proxy_preview", None):
+			proxy.clear_preview(self)
+			self._proxy_page.feedback.setText("切换分页已退出临时预览，原代理保持不变。")
+		if index == self.export_tab and not self._loading:
+			self.on_scan()
+		elif index == self.material_tab:
+			self.materials.refresh()
+		elif index == self.weight_tab and self._scan_cache:
+			weights.refresh(self, self._scan_cache)
+
+	def _safe_initial_scan(self):
+		if self._has_maya():
+			self.on_scan()
 
 	def _set_status(self, text, state="ok"):
-		self.lbl_status.setText(text)
-		self.btn_scan_badge.setProperty("state", state)
-		self.prog_health.setProperty("state", state)
-		badge_text = {
-			"ok": u"● 体检通过",
-			"warn": u"● 存在告警",
-			"err": u"● 存在错误",
-		}.get(state, u"● 待扫描")
-		self.btn_scan_badge.setText(badge_text)
+		# Transient feedback (selection, renaming) never changes the validation verdict.
+		self.lbl_status.setText(str(text) if len(str(text)) < 200 else str(text)[:196] + " …")
+		self.lbl_status.setToolTip(str(text))
+		self.lbl_status.setProperty("kind", "hint" if state == "ok" else state)
+		self.lbl_status.style().unpolish(self.lbl_status)
+		self.lbl_status.style().polish(self.lbl_status)
+
+	def _health(self, state):
+		self._healthy = state in ("ok", "warn")
+		self.btn_scan_badge.setText({"ok": "● 体检通过", "warn": "● 存在告警", "err": "● 存在错误"}.get(state, "● 待复检"))
+		self.prog_health.setValue({"ok": 100, "warn": 80, "err": 35}.get(state, 0))
 		for w in (self.btn_scan_badge, self.prog_health):
+			w.setProperty("state", state)
 			w.style().unpolish(w)
 			w.style().polish(w)
 
-	def on_scan(self):
-		if not self._has_maya():
-			self._set_status(u"当前为离线预览环境，无 Maya 场景可扫描。", state="warn")
-			return
-		mc = self._mc()
+	def invalidate_checks(self):
+		self._health("dirty")
+		self.lbl_export_summary.setText("重新体检后更新交付摘要。")
+		self.lbl_report_summary.setText("已修改，请复检后交付。")
+		self.lbl_repair.clear()
+		self.tbl_report.populate([])
+		self._report = {}
+		if self._scan_cache:
+			self.lbl_hud_stats.setText("代理 %d 块  ·  待复检" % len(self._scan_cache["sim_entries"]))
+			self._populate_sim_rail(self._scan_cache)
+
+	def _refresh_after_edit(self):
+		self.on_scan(full=False)
+
+	def on_scan(self, *_, full=True):
+		if self._loading or self._refreshing or not self._has_maya():
+			return False
+		self._refreshing = True
 		try:
-			scan = self.exp.scan_maya_cloth_scene(only_selected=self.chk_only_selected.isChecked(), skm_mode=self._skm_mode)
+			if self._view.temporary:
+				self._restore_view()
+			mc = self._mc()
+			self._resolve_pins()
+			scan = self.exp.scan_maya_cloth_scene(skm_mode=self._skm_mode, scope=self._scope or None)
+			self._scan_cache = scan
+			self.start_box.setVisible(not scan["sim_entries"])
+			self._report = {}
+			entries = scan["render_entries"]
+			scene_file = mc.file(q=True, sn=True) or ""
+			ca, skm = self.exp.suggest_cloth_export_names(entries, scene_file)
+			cur_root = self.le_root_name.text().strip()
+			if not cur_root or cur_root in ("CA_Hero_ClothPart", self._suggested["ca"]):
+				self.le_root_name.setText(ca)
+			self._suggested = {"ca": ca, "skm": skm}
+			self.lbl_fbx_preview.setText("FBX · %s.fbx" % skm)
+			self._view.capture(scan)
+			if self._skm_mode:
+				self._populate_skm_binding_ui(scan)
+			else:
+				self._populate_standalone_table(scan)
+			if full:
+				with workspace.transient():
+					self._report = self.exp.inspect_cloth_scene(scan, skm_mode=self._skm_mode,
+						apply_standard_weight_aliases=self.chk_alias_maxdist.isChecked(),
+						export_pin_sets=self.chk_export_pins.isChecked())
+				self._apply_report()
+			else:
+				self.invalidate_checks()
+			root = self._scope.get("root") or scan.get("root") or ""
+			label_text = root.split("|")[-1] or ("锁定 %d 项" % len(self._scope["nodes"]) if self._scope.get("nodes") else "自动识别")
+			self._asset_name = label_text
+			self._display_asset()
+			self.start_info.setText("%s  ·  %s  ·  %d 个渲染网格  ·  %d 根骨骼\n先选角色根组。独立 CA 可直接按 Render_* 和 Sim_* 配对。" % (
+				label_text, scan.get("scene_unit", ""), len(entries), len(self._report.get("joints") or [])))
+			self.lbl_asset.setToolTip("\n".join([root] + [n for _, n in entries + scan["sim_entries"]] + list(self._report.get("joints") or [])))
+			if full:
+				self._populate_sim_rail(scan)
+			self._refresh_block()
+			return self._healthy
 		except Exception as exc:
-			self.txt_raw_log.setPlainText(u"[扫描失败]\n%s" % exc)
-			self._set_status(u"扫描失败：%s" % exc, state="err")
-			return
+			self._report = {}
+			self._health("err")
+			self._scan_cache = None
+			self._active = ""
+			self.lst_sims.clear()
+			self.tbl_face_sets.setRowCount(0)
+			self.tbl_standalone_pairs.setRowCount(0)
+			self.quick_targets.clear()
+			self.cmb_face_set.clear()
+			weights.refresh(self, {})
+			proxy.refresh(self, {})
+			self.lbl_asset.setText("范围待确认")
+			self.lbl_export_summary.setText("")
+			self.lbl_repair.clear()
+			self.lbl_report_summary.setText("扫描中断，请修复后重新体检。")
+			self.lbl_hud_stats.setText("扫描中断")
+			self.txt_raw_log.setPlainText(str(exc))
+			self.tbl_report.populate([dict(status="ERROR", item="扫描失败", actual=str(exc), advice="检查角色范围后重试。")])
+			self._set_status("扫描失败 · %s" % exc, "err")
+			return False
+		finally:
+			self._refreshing = False
 
-		self._scan_cache = scan
-		scene_file = mc.file(q=True, sn=True) or ""
-		ca_suggest, skm_suggest = self.exp.suggest_cloth_export_names(scan["render_entries"], scene_file)
-		cur_root = self.le_root_name.text().strip()
-		if not cur_root or cur_root in ("CA_Hero_ClothPart", self._suggested["ca"]):
-			self.le_root_name.setText(ca_suggest)
-		self._suggested = {"ca": ca_suggest, "skm": skm_suggest}
-		self.lbl_fbx_preview.setText(u"FBX: %s.fbx" % skm_suggest)
-
-		self._populate_sim_rail(scan)
-		self._populate_weights_tab(scan)
-
-		sim_data = None
-		ren_data = None
-		bindings = None
-		faces = None
-		issues = []
-		raw_lines = [
-			u"=== 扫描结果 (线性单位: %s | 精度: LOD0) ===" % scan["scene_unit"],
-			u"模式: %s" % (u"模式 B（仅模拟 CA + SKM 面集）" if self._skm_mode else u"模式 A（独立 CA）"),
-			u"渲染网格 (%d): %s" % (len(scan["render_entries"]), ", ".join(k for k, _ in scan["render_entries"]) or u"无"),
-			u"模拟代理 (%d): %s" % (len(scan["sim_entries"]), ", ".join(k for k, _ in scan["sim_entries"]) or u"无"),
-		]
-
-		if scan["sim_entries"]:
-			try:
-				sim_data = self.exp._extract_maya_combined_mesh(
-					scan["sim_entries"], "SimMesh", True,
-					scan["selection_sets"], scan["weight_color_sets"],
-					check_sim_skin=self._skm_mode
-				)
-			except Exception as exc:
-				raw_lines.append(u"[模拟提取错误] %s" % exc)
-
+	def _apply_report(self):
+		report, scan = self._report, self._scan_cache
+		rows = report["rows"]
+		self.tbl_report.populate(rows)
+		errors = [r for r in rows if r["status"] == "ERROR"]
+		warnings = [r for r in rows if r["status"] == "WARN"]
+		state = "err" if errors else ("warn" if warnings else "ok")
+		self._health(state)
+		self.txt_raw_log.setPlainText(report.get("log") or "")
+		bindings = report.get("bindings") or {}
 		if self._skm_mode:
-			self._populate_skm_binding_ui(scan)
-			if scan["render_entries"] and scan["sim_entries"]:
-				try:
-					bindings, faces = self.exp._collect_skm_blocks(scan)
-					self._update_face_set_table(scan, bindings, faces)
-				except Exception as exc:
-					raw_lines.append(u"[面集绑定冲突] %s" % exc)
-					self._update_face_set_table(scan, None, None)
-		else:
-			self._populate_standalone_table(scan)
-			if scan["render_entries"] and scan["sim_entries"]:
-				try:
-					ren_data = self.exp._extract_maya_combined_mesh(
-						scan["render_entries"], "RenderMesh", False,
-						scan["selection_sets"], scan["weight_color_sets"],
-						scan["sim_group_by_parent"]
-					)
-				except Exception as exc:
-					raw_lines.append(u"[渲染提取错误] %s" % exc)
+			self._update_face_set_table(scan, bindings, report.get("faces"))
+		dyn = sum(bool(v) for v in bindings.values())
+		binding_stats = "动态 %d  ·  纯蒙皮 %d" % (dyn, len(bindings) - dyn) if self._skm_mode else "独立 CA"
+		summary = "%s  ·  骨骼 %d  ·  选区 %d\n权重层  %s" % (binding_stats, len(report.get("joints") or []),
+			len(scan["selection_sets"]), ", ".join(scan["weight_color_sets"]) or "无")
+		self.lbl_export_summary.setText(summary)
+		self.lbl_hud_stats.setText("代理 %d 块  ·  缝合 %d 对  ·  %d 错 / %d 警" % (
+			len(scan["sim_entries"]), report.get("sew_count", 0), len(errors), len(warnings)))
+		message = ("有 %d 项阻塞问题，双击定位。" % len(errors) if errors else
+			("有 %d 项建议，可继续导出。" % len(warnings) if warnings else "体检通过，可以导出。"))
+		self.lbl_report_summary.setText(message)
+		self._set_status(message, state)
+		if errors or warnings:
+			self.tbl_report.selectRow(rows.index((errors or warnings)[0]))
+		self._update_repair()
 
-		if sim_data and (ren_data or bindings is not None):
-			issues = self.exp.validate_cloth_export_bundle(sim_data, ren_data, scene_unit=scan["scene_unit"], skm_bindings=bindings)
-		elif scan["render_entries"] and scan["sim_entries"] and not sim_data:
-			issues = []
-
-		check_rows = self.exp.build_cloth_check_rows(
-			scan, sim_data=sim_data, ren_data=ren_data, bindings=bindings, issues=issues, skm_mode=self._skm_mode
-		)
-		self.tbl_report.populate(check_rows)
-
-		err_cnt = sum(1 for r in check_rows if r["status"] == "ERROR")
-		warn_cnt = sum(1 for r in check_rows if r["status"] == "WARN")
-		sew_cnt = sum(len(v) for v in getattr(sim_data, "sewings", {}).values()) if sim_data else 0
-		self.lbl_export_summary.setText(
-			u"CA 根名: %s  |  模拟区块: %d  |  缝合对: %d  |  选区: %d  |  权重层: %d" % (
-				self.le_root_name.text().strip() or ca_suggest,
-				len(scan["sim_entries"]),
-				sew_cnt,
-				len(scan["selection_sets"]),
-				len(scan["weight_color_sets"]),
-			)
-		)
-		for it in issues:
-			raw_lines.append(str(it))
-		self.txt_raw_log.setPlainText("\n".join(raw_lines))
-
-		self.lbl_hud_stats.setText(
-			u"代理 %d 块  ·  缝合 %d 对  ·  %d 错 / %d 警" % (len(scan["sim_entries"]), sew_cnt, err_cnt, warn_cnt)
-		)
-		if err_cnt:
-			self.prog_health.setValue(35)
-			self.lbl_report_summary.setText(u"发现 %d 项阻塞错误，请先按表格修复。" % err_cnt)
-			self._set_status(u"体检未通过：%d 项错误，%d 项告警。" % (err_cnt, warn_cnt), state="err")
-		elif warn_cnt:
-			self.prog_health.setValue(80)
-			self.lbl_report_summary.setText(u"无阻塞错误，有 %d 项告警可按需优化，当前可导出。" % warn_cnt)
-			self._set_status(u"扫描完成：%d 项告警，可以直接导出。" % warn_cnt, state="warn")
-		else:
-			self.prog_health.setValue(100)
-			self.lbl_report_summary.setText(u"全部体检通过，可直接导出 UE 5.8 OpenUSD。")
-			self._set_status(u"体检全部通过：可一键导出。", state="ok")
+	def current_sim(self):
+		return self._active
 
 	def _populate_sim_rail(self, scan):
 		mc = self._mc()
+		failed = set()
+		warnings = set()
+		for issue in self._report.get("rows", []):
+			if issue["status"] not in ("ERROR", "WARN"):
+				continue
+			nodes = {c.partition(".")[0] for c in issue.get("components", [])}
+			destination = failed if issue["status"] == "ERROR" else warnings
+			destination.update(k for k, n in scan["sim_entries"] if n in nodes)
+			if issue.get("fix") == "binding" and self._skm_mode:
+				for name, members in scan.get("binding_sets", {}).items():
+					if any(f.partition(".")[0] in nodes for f in members):
+						destination.update(self.exp._sim_targets(name))
+		self.lst_sims.blockSignals(True)
 		self.lst_sims.clear()
-		for block_name, node in scan["sim_entries"]:
-			faces = mc.polyEvaluate(node, f=True)
-			uvs = mc.polyEvaluate(node, uv=True)
+		palette = workspace.palette(scan["sim_entries"])
+		legend = []
+		active_row = 0
+		for i, (block_name, node) in enumerate(scan["sim_entries"]):
+			if node == self._active:
+				active_row = i
+			faces = mc.polyEvaluate(node, triangle=True)
+			layers = set(mc.polyColorSet(node, query=True, allColorSets=True) or [])
 			skins = [h for h in (mc.listHistory(node, pdo=True) or []) if mc.nodeType(h) == "skinCluster"]
+			problems = [r for r in self._report.get("rows", []) if r["status"] == "ERROR" and
+				(any(c.partition(".")[0] == node for c in r.get("components", [])) or block_name in r.get("actual", "").split(","))]
+			weight = "已赋权" if layers.intersection({"SimMask", "MaxDistance"}) else "待赋权"
 			item = QtWidgets.QListWidgetItem()
-			item.setData(Qt.DisplayRole, u"Sim_%s" % block_name)
-			item.setData(Qt.UserRole, u"%d 面 · UV %d · 蒙皮 %d" % (faces, uvs, len(skins)))
+			tint = QtGui.QColor.fromRgbF(*palette[block_name]).name()
+			legend.append('<span style="color:%s">● %s</span>' % (tint, block_name))
+			marker = ERR if block_name in failed else (WARN if block_name in warnings else (ACCENT if self._healthy else MUTED))
+			item.setData(Qt.UserRole + 2, marker)
+			item.setData(Qt.DisplayRole, "Sim_" + block_name)
+			item.setData(Qt.UserRole, "%d 三角 · 蒙皮 %d · %s" % (faces, len(skins), weight))
 			item.setData(Qt.UserRole + 1, node)
+			item.setToolTip(node + "\n" + "\n".join(r["advice"] for r in problems))
 			self.lst_sims.addItem(item)
+		self.lst_sims.setCurrentRow(active_row)
+		self.lst_sims.blockSignals(False)
+		self._active = self.lst_sims.currentItem().data(Qt.UserRole + 1) if self.lst_sims.currentItem() else ""
+		self.lbl_legend.setText("  ".join(legend) + "<br>灰色 纯蒙皮 · 红色 冲突")
 
-	def _populate_weights_tab(self, scan):
-		mc = self._mc()
-		self.lst_selections.clear()
-		for sname in scan["selection_sets"]:
-			cnt = len(mc.ls(mc.sets(sname, query=True) or [], flatten=True) or [])
-			it = QtWidgets.QListWidgetItem(u"%s  (%d 成员)" % (sname, cnt))
-			it.setData(Qt.UserRole, sname)
-			self.lst_selections.addItem(it)
+	def _active_changed(self, item, *_):
+		if item and self._scan_cache:
+			if self._active != item.data(Qt.UserRole + 1) and getattr(self, "_proxy_preview", None):
+				proxy.clear_preview(self)
+				self._proxy_page.feedback.setText("切换区块已退出临时预览，原代理保持不变。")
+			self._active = item.data(Qt.UserRole + 1)
+			self._refresh_block()
+			if self._skm_mode:
+				for i in range(self.tbl_face_sets.rowCount()):
+					if self._active_key() in self.tbl_face_sets.item(i, 2).text().split(", "):
+						self.tbl_face_sets.selectRow(i)
+						break
 
-		self.lst_color_sets.clear()
-		for cname in scan["weight_color_sets"]:
-			suffix = u"  →  自动映射为 MaxDistance" if (cname == "SimMask" and self.chk_alias_maxdist.isChecked()) else ""
-			self.lst_color_sets.addItem(u"%s%s" % (cname, suffix))
+	def _active_key(self):
+		return next((k for k, n in (self._scan_cache or {}).get("sim_entries", []) if n == self._active), "")
+
+	def _refresh_block(self):
+		key = self._active_key()
+		if self._skm_mode:
+			for i in range(self.quick_targets.count()):
+				item = self.quick_targets.item(i)
+				item.setSelected(item.data(Qt.UserRole) == key)
+			if key:
+				self.cmb_sim_target.setCurrentText(key)
+		bindings = self._report.get("bindings") or {}
+		names = [k for k, targets in bindings.items() if key in targets]
+		if not names:
+			table = self.tbl_face_sets if self._skm_mode else self.tbl_standalone_pairs
+			col = 2 if self._skm_mode else 1
+			names = [table.item(i, 0).text() for i in range(table.rowCount()) if key and
+				(key if self._skm_mode else "Sim_" + key) in table.item(i, col).text().split(", ")]
+		weights.refresh(self, self._scan_cache)
+		pins = [self.lst_selections.item(i).data(Qt.UserRole) for i in range(self.lst_selections.count())]
+		detail = ("关联  " + "、".join(names)) if names else ("未发现显式关联" if key else "尚无代理")
+		if pins:
+			detail += "\n选区  " + "、".join(pins)
+		self.lbl_block.setToolTip(detail)
+		self.lbl_block.setText(detail)
+		proxy.refresh(self, self._scan_cache)
+		if self.tabs.currentIndex() == self.material_tab:
+			self.materials.refresh()
 
 	def _populate_skm_binding_ui(self, scan):
 		self._available_targets = [key for key, _ in scan["sim_entries"]]
+		self._drafts = {k: v for k, v in self._drafts.items() if k in scan["render_face_sets"]}
 		self.cmb_sim_target.clear()
 		self.cmb_sim_target.addItems(self._available_targets)
+		self.quick_targets.clear()
+		for key in self._available_targets:
+			item = QtWidgets.QListWidgetItem("  Sim_" + key + "  ")
+			item.setData(Qt.UserRole, key)
+			self.quick_targets.addItem(item)
 		previous = self.cmb_face_set.currentText()
 		self.cmb_face_set.blockSignals(True)
 		self.cmb_face_set.clear()
@@ -1055,17 +1413,18 @@ class ZionChaosClothWindow(QtWidgets.QDialog):
 			self.tbl_face_sets.setItem(r, 1, QtWidgets.QTableWidgetItem(str(fcnt)))
 			self.tbl_face_sets.setItem(r, 2, QtWidgets.QTableWidgetItem(target_txt))
 		self.tbl_face_sets.resizeColumnsToContents()
+		if self.cmb_face_set.currentIndex() >= 0:
+			self.tbl_face_sets.selectRow(self.cmb_face_set.currentIndex())
 
 	def _populate_standalone_table(self, scan):
 		self.tbl_standalone_pairs.setRowCount(0)
 		sim_keys = {k for k, _ in scan["sim_entries"]}
-		groups = scan.get("sim_group_by_parent") or {}
-		for rkey, _ in scan["render_entries"]:
+		for rkey, render in scan["render_entries"]:
 			r = self.tbl_standalone_pairs.rowCount()
 			self.tbl_standalone_pairs.insertRow(r)
-			if rkey in groups:
-				sim_txt = ", ".join(u"Sim_%s" % x for x in groups[rkey])
-				status = u"1:N 自动配对"
+			if self._mc().attributeQuery("zionSimTargets", node=render, exists=True) and self.exp._sim_targets(render):
+				sim_txt = ", ".join("Sim_" + x for x in self.exp._sim_targets(render))
+				status = "显式目标" if len(self.exp._sim_targets(render)) == 1 else "请只指定一个代理"
 			elif rkey in sim_keys:
 				sim_txt = u"Sim_%s" % rkey
 				status = u"1:1 自动配对"
@@ -1096,58 +1455,116 @@ class ZionChaosClothWindow(QtWidgets.QDialog):
 				pass
 
 	def _on_rename_selected_to_sim(self):
-		if not self._has_maya():
+		if getattr(self, "_proxy_preview", None):
+			self._set_status("请先应用或退出代理预览。", "warn")
 			return
-		mc = self._mc()
-		sel = mc.ls(selection=True, type="transform", long=True) or []
-		if not sel:
-			self._set_status(u"请先在视口选中一个待命名的代理网格。", state="warn")
+		if not self._active:
+			self._set_status("请先选中代理。", "warn")
 			return
-		short = sel[0].rsplit("|", 1)[-1].rsplit(":", 1)[-1]
-		default_name = short if short.lower().startswith("sim_") else ("Sim_" + short.replace("_Chaos", ""))
-		text, ok = QtWidgets.QInputDialog.getText(self, u"规范模拟代理命名", u"输入新名称（须以 Sim_ 开头）：", text=default_name)
-		if not ok or not text.strip():
+		if self._drafts:
+			self._set_status("请先写入或放弃面集草稿。", "warn")
 			return
-		new_name = text.strip()
-		if not new_name.lower().startswith("sim_"):
-			new_name = "Sim_" + new_name
-		mc.undoInfo(openChunk=True, chunkName="ZionClothRenameSim")
+		name, ok = QtWidgets.QInputDialog.getText(self, "同步改名", "代理名（自动更新目标引用）", text="Sim_" + self._active_key())
+		if not ok or not name.strip():
+			return
 		try:
-			mc.rename(sel[0], new_name)
-		finally:
-			mc.undoInfo(closeChunk=True)
-		self.on_scan()
+			self._restore_view()
+			scan = self.exp.scan_maya_cloth_scene(skm_mode=True, scope=self._scope or None)
+			old = self._active
+			self._active = workspace.rename_proxy(self.exp, scan, old, name)
+			if self._scope.get("root") == old:
+				self._scope["root"] = self._active
+			if "nodes" in self._scope:
+				self._scope["nodes"] = [self._active if p == old else p for p in self._scope["nodes"]]
+			self.on_scan()
+		except Exception as exc:
+			self._set_status(str(exc), "err")
+
+	def _nodes(self, kind):
+		return [n for _, n in (self._scan_cache or {}).get(kind + "_entries", []) if self._mc().objExists(n)]
+
+	def _restore_view(self):
+		proxy.clear_preview(self)
+		self._view.restore()
+		for b in (self.btn_vp_wire, self.btn_vp_vcol):
+			b.blockSignals(True)
+			b.setChecked(False)
+			b.blockSignals(False)
 
 	def _on_viewport_filter(self, mode):
-		if not self._has_maya() or not self._scan_cache:
-			return
-		mc = self._mc()
-		sim_nodes = [n for _, n in self._scan_cache.get("sim_entries", []) if mc.objExists(n)]
-		ren_nodes = [n for _, n in self._scan_cache.get("render_entries", []) if mc.objExists(n)]
-		for n in sim_nodes:
-			mc.setAttr(n + ".visibility", mode in ("all", "sim"))
-		for n in ren_nodes:
-			mc.setAttr(n + ".visibility", mode in ("all", "render"))
-		self._set_status(u"视口显示已切换为：%s" % {"all": u"全部", "sim": u"仅看代理", "render": u"仅看高模"}[mode])
+		if self._scan_cache:
+			self._view.clear_overlay()
+			for kind in ("sim", "render"):
+				self._view.display(self._nodes(kind), mode in (kind, "all"))
+			self._set_status("显示已切换，可用「恢复原显示」还原。")
 
 	def _on_toggle_sim_wireframe(self, checked):
-		if not self._has_maya() or not self._scan_cache:
-			return
-		mc = self._mc()
-		for _, n in self._scan_cache.get("sim_entries", []):
-			for shp in mc.listRelatives(n, shapes=True, noIntermediate=True, fullPath=True) or []:
-				if mc.nodeType(shp) == "mesh":
-					mc.setAttr(shp + ".overrideEnabled", 1 if checked else 0)
-					mc.setAttr(shp + ".overrideShading", 0 if checked else 1)
+		self._view.shape_flags(self._nodes("sim"), overrideEnabled=int(checked), overrideShading=int(not checked))
 
 	def _on_toggle_sim_vcolors(self, checked):
-		if not self._has_maya() or not self._scan_cache:
+		self._view.shape_flags(self._nodes("sim"), displayColors=int(checked))
+
+	def _toggle_visible(self):
+		if self._active and self._mc().objExists(self._active):
+			self._view.display([self._active], not self._mc().getAttr(self._active + ".visibility"))
+
+	def _toggle_lock(self):
+		if self._active:
+			mc = self._mc()
+			shapes = mc.listRelatives(self._active, shapes=True, noIntermediate=True, fullPath=True) or []
+			if shapes:
+				locked = mc.getAttr(shapes[0] + ".overrideEnabled") and mc.getAttr(shapes[0] + ".overrideDisplayType") == 2
+				self._view.shape_flags([self._active], overrideEnabled=1, overrideDisplayType=0 if locked else 2)
+				self._set_status("已解除视口选择锁定" if locked else "已锁定视口选择")
+
+	def _isolate(self):
+		if self._active:
+			self._view.clear_overlay()
+			self._view.display(self._nodes("render") + self._nodes("sim"), False)
+			self._view.display([self._active], True)
+
+	def _select_related(self):
+		if not self._active:
 			return
-		mc = self._mc()
-		for _, n in self._scan_cache.get("sim_entries", []):
-			for shp in mc.listRelatives(n, shapes=True, noIntermediate=True, fullPath=True) or []:
-				if mc.nodeType(shp) == "mesh":
-					mc.setAttr(shp + ".displayColors", 1 if checked else 0)
+		try:
+			key = self._active_key()
+			self._view.clear_overlay()
+			groups = workspace.partitions(self.exp, self._scan_cache, self._skm_mode)
+			faces = sorted({f for targets, group in groups.values() if key in targets for f in group})
+			if not faces:
+				raise ValueError("当前代理没有驱动渲染面。")
+			self._view.display({f.partition(".")[0] for f in faces}, True)
+			self._mc().select(faces, replace=True)
+			self._set_status("已选中 %d 个关联面。" % len(faces))
+		except Exception as exc:
+			self._set_status(str(exc), "warn")
+
+	def _show_partitions(self):
+		if not self._scan_cache:
+			return
+		try:
+			self.on_scan()
+			errors = [c for r in self._report.get("rows", []) if r["status"] == "ERROR" for c in r.get("components", [])]
+			colors = workspace.partition_colors(self.exp, self._scan_cache, self._skm_mode, errors)
+			if not colors:
+				raise ValueError("未找到渲染区块。请检查角色范围与模式。")
+			proxy.clear_preview(self)
+			self._view.overlay(self._scan_cache, colors)
+			self._view.display(self._nodes("sim"), False)
+			self._set_status("红色为冲突或异常，灰色为纯蒙皮。编辑前请恢复原显示。")
+		except Exception as exc:
+			self._set_status(str(exc), "err")
+
+	def _ghost(self):
+		if self._scan_cache:
+			try:
+				proxy.clear_preview(self)
+				self._view.overlay(self._scan_cache)
+				self._view.display(self._nodes("sim"), True)
+				self.btn_vp_wire.setChecked(True)
+				self._set_status("高模半透明，模拟代理显示线框。")
+			except Exception as exc:
+				self._set_status(str(exc), "err")
 
 	def _on_select_all_cloth(self):
 		if not self._has_maya() or not self._scan_cache:
@@ -1173,7 +1590,12 @@ class ZionChaosClothWindow(QtWidgets.QDialog):
 		is_bound = bool(name) and mc.attributeQuery("zionSimTargets", node=name, exists=True)
 		targets = self.exp._sim_targets(name) if is_bound else []
 		self.le_sim_targets.blockSignals(True)
-		self.le_sim_targets.setText(", ".join(targets))
+		self._editing = name
+		if self.tbl_face_sets.rowCount() == self.cmb_face_set.count() and name:
+			self.tbl_face_sets.blockSignals(True)
+			self.tbl_face_sets.selectRow(self.cmb_face_set.currentIndex())
+			self.tbl_face_sets.blockSignals(False)
+		self.le_sim_targets.setText(self._drafts.get(name, ", ".join(targets)))
 		self.le_sim_targets.setModified(False)
 		self.le_sim_targets.blockSignals(False)
 		if not name:
@@ -1187,128 +1609,194 @@ class ZionChaosClothWindow(QtWidgets.QDialog):
 		self.btn_save_binding.setEnabled(bool(name))
 		self.btn_static_binding.setEnabled(bool(name))
 		self.btn_remove_binding.setEnabled(is_bound)
+		self.btn_discard.setEnabled(name in self._drafts)
+		if name in self._drafts:
+			self.le_sim_targets.setModified(True)
+			self.lbl_binding_state.setText("尚未写入 · 已保留草稿，请写入或放弃。")
+
+	def _draft_changed(self, text):
+		if self._editing:
+			self._drafts[self._editing] = text
+			self.btn_discard.setEnabled(True)
+			self.lbl_binding_state.setText("尚未写入 · 请点「写入绑定」或放弃当前草稿。")
+
+	def _discard_draft(self):
+		self._drafts.pop(self._editing, None)
+		self._show_binding(self._editing)
 
 	def _on_append_target(self):
-		cur = self.le_sim_targets.text()
-		merged = self.exp._parse_sim_targets(cur + "," + self.cmb_sim_target.currentText())
-		self.le_sim_targets.setText(", ".join(merged))
+		self.le_sim_targets.setText(self.cmb_sim_target.currentText())
 		self.le_sim_targets.setModified(True)
 
 	def _on_update_binding(self, mode="save"):
-		if not self._has_maya():
-			return
-		mc = self._mc()
 		name = self.cmb_face_set.currentText()
 		if not name:
 			return
-		if mode == "static":
-			self.le_sim_targets.setText("")
-			value = ""
-		elif mode == "save":
-			try:
-				value = self.exp._binding_input(self.le_sim_targets.text(), self._available_targets)
-			except ValueError as exc:
-				self._set_status(u"未写入绑定：%s" % exc, state="err")
-				return
-		mc.undoInfo(openChunk=True, chunkName="ZionClothFaceBinding")
+		mc = self._mc()
 		try:
-			if mode == "remove":
-				if mc.attributeQuery("zionSimTargets", node=name, exists=True):
-					mc.deleteAttr(name + ".zionSimTargets")
-			else:
-				if not mc.attributeQuery("zionSimTargets", node=name, exists=True):
-					mc.addAttr(name, longName="zionSimTargets", dataType="string")
-				mc.setAttr(name + ".zionSimTargets", value, type="string")
-		finally:
-			mc.undoInfo(closeChunk=True)
-		self.le_sim_targets.setModified(False)
-		self.on_scan()
+			if hasattr(mc, "createNode"):
+				workspace.validate_set(self.exp, name, self._effective_scope())
+			value = self.exp._binding_input(self.le_sim_targets.text(), self._available_targets) if mode == "save" else ""
+			with workspace.edit("ZionClothFaceBinding"):
+				exists = mc.attributeQuery("zionSimTargets", node=name, exists=True)
+				if mode == "remove":
+					if exists:
+						mc.deleteAttr(name + ".zionSimTargets")
+				else:
+					if not exists:
+						mc.addAttr(name, longName="zionSimTargets", dataType="string")
+					mc.setAttr(name + ".zionSimTargets", value, type="string")
+			self._drafts.pop(name, None)
+			self._refresh_after_edit()
+		except Exception as exc:
+			self._set_status("未写入绑定 · %s" % exc, "err")
+
+	def bind_created_proxy(self, node, faces, bind=True):
+		mc = self._mc()
+		node = (mc.ls(node, long=True) or [node])[0]
+		key = self.exp._parse_block_role_and_name(node)[1]
+		if not key:
+			raise ValueError("代理名无效。")
+		name = workspace.bind_faces(self.exp, faces, [key], self._effective_scope()) if bind else ""
+		if self._scope and not workspace.in_scope(node, self._scope):
+			self._resolve_pins()
+			if not workspace.in_scope(node, self._scope):
+				self._scope.setdefault("nodes", []).append(node)
+		self._active = node
+		if bind:
+			self._set_mode(True, rescan=False)
+		self._refresh_after_edit()
+		self._set_status("已接入 %s，请继续制作或体检。" % key)
+		if name:
+			self.cmb_face_set.setCurrentText(name)
+
+	def _bind_selected(self, static):
+		try:
+			keys = [] if static else [i.data(Qt.UserRole) for i in self.quick_targets.selectedItems()]
+			if not keys and not static:
+				raise ValueError("请点选至少一个模拟代理。")
+			name = workspace.bind_faces(self.exp, self._mc().ls(sl=True, long=True), keys, self._effective_scope())
+			self._refresh_after_edit()
+			self.cmb_face_set.setCurrentText(name)
+			self._set_status("已写入 %s · %s，体检可定位共享边冲突。" % (name, "、".join(keys) or "纯蒙皮"))
+		except Exception as exc:
+			self._set_status(str(exc), "err")
+
+	def _edit_members(self, action, *_):
+		try:
+			name = self.cmb_face_set.currentText()
+			if not name:
+				raise ValueError("请先选择要编辑的面集。")
+			count = workspace.change_members(self.exp, name, self._effective_scope(), action)
+			self._refresh_after_edit()
+			self._set_status("%s 现在有 %d 个面。" % (name, count))
+		except Exception as exc:
+			self._set_status(str(exc), "err")
 
 	def _on_create_quick_face_set(self):
-		if not self._has_maya():
-			return
-		text, ok = QtWidgets.QInputDialog.getText(self, u"新建渲染面集", u"面集名称（建议 Cloth_<部位>）：", text="Cloth_Part")
+		text, ok = QtWidgets.QInputDialog.getText(self, "新建渲染面集", "名称", text="Cloth_Part")
 		if not ok or not text.strip():
 			return
 		try:
+			workspace.render_faces(self.exp, self._mc().ls(sl=True, long=True), self._effective_scope())
 			created, cnt = self.exp.create_quick_render_face_set(text.strip())
-			self.on_scan()
-			idx = self.cmb_face_set.findText(created)
-			if idx >= 0:
-				self.cmb_face_set.setCurrentIndex(idx)
-			self._set_status(u"已创建面集 %s（%d 个面），请选择目标并点「写入绑定」。" % (created, cnt))
+			self._refresh_after_edit()
+			self.cmb_face_set.setCurrentText(created)
+			self._set_status("已创建面集 %s（%d 个面），请选择目标并写入绑定。" % (created, cnt))
 		except Exception as exc:
-			self._set_status(str(exc), state="err")
+			self._set_status(str(exc), "err")
 
 	def _on_select_current_face_set(self):
 		name = self.cmb_face_set.currentText()
-		if name and self._has_maya() and self._mc().objExists(name):
+		if name and self._mc().objExists(name):
+			self._view.clear_overlay()
 			self._mc().select(name, replace=True)
-			self._set_status(u"已在视口选中面集：%s" % name)
+			self._set_status("已在视口选中面集 %s" % name)
 
 	def _on_delete_current_face_set(self):
 		name = self.cmb_face_set.currentText()
-		if name and self._has_maya() and self._mc().objExists(name):
-			self._mc().delete(name)
-			self.on_scan()
+		if name and self._mc().objExists(name):
+			try:
+				count = len(workspace.validate_set(self.exp, name, self._effective_scope()))
+				if QtWidgets.QMessageBox.question(self, "删除面集", "删除 %s 和其绑定？%d 个面将恢复网格规则。不会删除模型。" % (
+						name, count), QtWidgets.QMessageBox.Yes | QtWidgets.QMessageBox.No, QtWidgets.QMessageBox.No) == QtWidgets.QMessageBox.Yes:
+					self._mc().delete(name)
+					self._drafts.pop(name, None)
+					self._refresh_after_edit()
+			except Exception as exc:
+				self._set_status(str(exc), "err")
 
-	def _on_selection_set_clicked(self, item):
-		sname = item.data(Qt.UserRole)
-		if sname and self._has_maya() and self._mc().objExists(sname):
-			self._mc().select(sname, replace=True)
-			self._set_status(u"已在视口选中预置选区：%s" % sname)
+	def _locate(self, row_index):
+		rows = self._report.get("rows", [])
+		if not 0 <= row_index < len(rows):
+			self._set_status("请先体检并选中一条问题。", "warn")
+			return
+		self._restore_view()
+		entry = rows[row_index]
+		components = entry.get("components") or []
+		if components:
+			mc = self._mc()
+			found = mc.ls(components, long=True) or []
+			if found:
+				objects = {p.partition(".")[0] for p in found}
+				self._view.display(objects, True)
+				for i, (_, node) in enumerate(self._scan_cache["sim_entries"]):
+					if node in objects:
+						self.lst_sims.setCurrentRow(i)
+						break
+				mc.select(found, replace=True)
+				if not mc.about(batch=True):
+					mc.viewFit()
+		self._set_status(entry.get("advice", "") + "  " + entry.get("actual", ""), "warn")
 
-	def _on_create_pin_set(self):
-		if not self._has_maya():
-			return
-		text, ok = QtWidgets.QInputDialog.getText(self, u"新建预置选区", u"选区名称（Pin_ / Sel_ / Chaos_ 开头）：", text="Pin_Waist")
-		if not ok or not text.strip():
-			return
-		try:
-			created, cnt = self.exp.create_preset_selection_set(text.strip())
-			self.on_scan()
-			self._set_status(u"已创建预置选区 %s（%d 个成员）。" % (created, cnt))
-		except Exception as exc:
-			self._set_status(str(exc), state="err")
-
-	def _on_delete_pin_set(self):
-		item = self.lst_selections.currentItem()
-		if not item or not self._has_maya():
-			return
-		sname = item.data(Qt.UserRole)
-		if sname and self._mc().objExists(sname):
-			self._mc().delete(sname)
-			self.on_scan()
-
-	def _on_ensure_max_distance(self):
-		if not self._has_maya() or not self._scan_cache:
-			return
-		nodes = [n for _, n in self._scan_cache.get("sim_entries", [])]
-		if not nodes:
-			self._set_status(u"未找到模拟代理网格（Sim_*）。", state="warn")
-			return
-		created = self.exp.ensure_weight_color_set(nodes, color_set="MaxDistance", default_value=1.0)
-		self.on_scan()
-		self._set_status(u"已补齐并显示 MaxDistance 权重层（新建 %d 个）。" % len(created))
-
-	def _on_fill_weight(self, val):
-		if not self._has_maya():
-			return
-		try:
-			cnt = self.exp.fill_selected_vertices_weight(val, color_set="MaxDistance")
-			self.on_scan()
-			self._set_status(u"已将 %d 个选中顶点的 MaxDistance 设为 %.1f。" % (cnt, val))
-		except Exception as exc:
-			self._set_status(str(exc), state="err")
-
-	def _on_open_paint_vertex_color(self):
-		if not self._has_maya():
-			return
+	def _open_uv(self):
 		try:
 			import maya.mel as mel
-			mel.eval("PaintVertexColorTool;")
+			if not self._mc().about(batch=True):
+				mel.eval("TextureViewWindow;")
 		except Exception as exc:
-			self._set_status(u"无法打开顶点色笔刷：%s" % exc, state="warn")
+			self._set_status("请从 Maya 的 UV 菜单打开 UV 编辑器 · %s" % exc, "warn")
+
+	def _repair(self):
+		index = self.tbl_report.currentRow()
+		self._locate(index)
+		rows = self._report.get("rows", [])
+		if 0 <= index < len(rows):
+			fix = rows[index].get("fix")
+			if fix == "scope":
+				self._set_status("请选一个角色根组，点上方「选角色组」，或在绑定页锁定所选模型。", "warn")
+			self._goto({"binding": 1, "scope": 1, "weights": self.weight_tab, "materials": self.material_tab}.get(fix, 0))
+			if fix == "uv" and any(".f[" in c for c in rows[index].get("components", [])):
+				self._open_uv()
+
+	def _select_delivery(self):
+		self._restore_view()
+		self.on_scan()
+		nodes = self._nodes("sim")
+		if not self._skm_mode or self.chk_export_fbx.isChecked():
+			nodes += self._nodes("render")
+		if nodes:
+			self._mc().select(nodes, replace=True)
+			self._set_status("已选中 %d 个交付网格，完整路径见原始日志。" % len(nodes))
+
+	def _fbx_path(self):
+		path = self.le_usd_path.text().strip()
+		return os.path.join(os.path.dirname(os.path.abspath(path)), self._suggested["skm"] + ".fbx") if path else ""
+
+	def _update_repair(self):
+		self.btn_auto_export.setVisible(self._skm_mode)
+		self._same_pair = False
+		if self._skm_mode:
+			if self._previous_pair:
+				self._same_pair = self._previous_pair == workspace.signature(self._report.get("fingerprint"), self._fbx_path())
+			self.lbl_repair.setText("SKM 与上次交付一致，可仅更新 USD。" if self._same_pair else
+				"首次交付、SKM 已变化或无法核对配套文件，建议成对导出。")
+		else:
+			self.lbl_repair.setText("布料高模随 USD 交付，主体按项目流程另出 FBX。")
+
+	def _recommend_export(self):
+		if self.on_scan():
+			self.chk_export_fbx.setChecked(not self._same_pair)
 
 	def _on_recalc_names(self):
 		if not self._has_maya() or not self._scan_cache:
@@ -1341,42 +1829,55 @@ class ZionChaosClothWindow(QtWidgets.QDialog):
 	def on_export(self):
 		if not self._has_maya():
 			return
-		if self._skm_mode and self.le_sim_targets.isModified():
-			self._set_status(u"面集 %s 的修改尚未写入，请先点「写入绑定」或重新扫描。" % self.cmb_face_set.currentText(), state="warn")
+		if getattr(self, "_proxy_preview", None):
+			self._set_status("代理预览尚未应用。请在代理制作页应用或退出预览后导出。", "warn")
 			return
-		out_file = self.le_usd_path.text().strip()
-		if not out_file:
+		if self._skm_mode and self._drafts:
+			self._goto(1)
+			self.cmb_face_set.setCurrentText(next(iter(self._drafts)))
+			self._set_status("面集 %s 的修改尚未写入，请写入或放弃草稿。" % "、".join(self._drafts), "warn")
+			return
+		self._restore_view()
+		if not self.on_scan():
+			return
+		if not self.le_usd_path.text().strip():
 			self._on_browse_usd()
-			out_file = self.le_usd_path.text().strip()
-		if not out_file:
+		path = self.le_usd_path.text().strip()
+		if not path:
 			return
-		want_fbx = self._skm_mode and self.chk_export_fbx.isChecked()
-		fbx_file = os.path.join(os.path.dirname(os.path.abspath(out_file)), self._suggested["skm"] + ".fbx") if want_fbx else ""
-		if want_fbx and os.path.exists(fbx_file):
-			if QtWidgets.QMessageBox.question(
-				self, u"覆盖 SKM FBX", u"导出将同时覆盖已有文件 %s，是否继续？" % fbx_file
-			) != QtWidgets.QMessageBox.Yes:
-				return
+		if Path(path).suffix.lower() not in (".usda", ".usd", ".usdc"):
+			self._set_status("请使用 .usda、.usd 或 .usdc 文件名。", "err")
+			return
 		try:
-			issues = self.exp.export_maya_cloth_to_usd(
-				output_path=out_file,
-				root_prim_name=self.le_root_name.text().strip() or self._suggested["ca"],
-				only_selected=self.chk_only_selected.isChecked(),
-				apply_standard_weight_aliases=self.chk_alias_maxdist.isChecked(),
-				skm_mode=self._skm_mode,
-				export_fbx=want_fbx,
-				fbx_output_path=fbx_file or None
-			)
-			msg = [u"[导出成功] %s" % out_file]
+			self._update_repair()
+			want_fbx = self._skm_mode and self.chk_export_fbx.isChecked()
+			fbx = self._fbx_path() if want_fbx else ""
+			if self._skm_mode and not want_fbx and not self._same_pair:
+				if QtWidgets.QMessageBox.question(self, "无法核对配套 FBX",
+						"当前 SKM 与上次交付不一致或缺少记录。仅更新 USD 可能导致分区错位。仍然仅导出 USD？",
+						QtWidgets.QMessageBox.Yes | QtWidgets.QMessageBox.No, QtWidgets.QMessageBox.No) != QtWidgets.QMessageBox.Yes:
+					return
+			overwrite = [p for p in (path, fbx) if p and os.path.exists(p)]
+			if overwrite and QtWidgets.QMessageBox.question(self, "确认覆盖", "覆盖以下文件？\n" + "\n".join(overwrite),
+					QtWidgets.QMessageBox.Yes | QtWidgets.QMessageBox.No, QtWidgets.QMessageBox.No) != QtWidgets.QMessageBox.Yes:
+				return
+			with workspace.transient():
+				issues = self.exp.export_maya_cloth_to_usd(
+					output_path=path, root_prim_name=self.le_root_name.text().strip() or self._suggested["ca"],
+					apply_standard_weight_aliases=self.chk_alias_maxdist.isChecked(), skm_mode=self._skm_mode,
+					export_fbx=want_fbx, fbx_output_path=fbx or None, scope=self._scope or None,
+					export_pin_sets=self.chk_export_pins.isChecked())
+			msg = ["[导出成功] " + p for p in (path, fbx) if p]
+			self.txt_raw_log.setPlainText("\n".join(msg + [str(w) for w in issues]))
 			if want_fbx:
-				msg.append(u"[导出成功] %s" % fbx_file)
-			for w in issues:
-				msg.append(str(w))
-			self.txt_raw_log.setPlainText("\n".join(msg))
-			self._set_status(u"导出完成：%s" % os.path.basename(out_file), state="warn" if issues else "ok")
+				self._previous_pair = workspace.signature(self._report.get("fingerprint"), fbx)
+				self._update_repair()
+			if self._save_config():
+				self._set_status("已导出 " + "、".join(os.path.basename(p) for p in (path, fbx) if p) + "。保存场景可保留本次交付记录。")
 		except Exception as exc:
-			self.txt_raw_log.setPlainText(u"[导出失败]\n%s" % exc)
-			self._set_status(u"导出失败：%s" % exc, state="err")
+			self._health("err")
+			self.txt_raw_log.setPlainText("[导出失败]\n%s" % exc)
+			self._set_status("导出失败 · %s" % exc, "err")
 
 	def show_guide(self):
 		"""读取随包分发的速查卡，离线环境也可查阅。"""
@@ -1404,8 +1905,21 @@ class ZionChaosClothWindow(QtWidgets.QDialog):
 		if self._has_maya():
 			dock_to_maya_workspace(self)
 
+	def _shutdown(self, *_):
+		if self._jobs or self._callbacks:
+			import maya.api.OpenMaya as om
+			for jid in self._jobs:
+				if self._mc().scriptJob(exists=jid):
+					self._mc().scriptJob(kill=jid, force=True)
+			for cid in self._callbacks:
+				om.MMessage.removeCallback(cid)
+			self._callbacks.clear()
+			self._jobs.clear()
+		self._before_scene_change()
+
 	def closeEvent(self, event):
 		global _WINDOW_INSTANCE
+		self._shutdown()
 		if _WINDOW_INSTANCE is self:
 			_WINDOW_INSTANCE = None
 		super().closeEvent(event)
@@ -1428,6 +1942,7 @@ def dock_to_maya_workspace(window_instance):
 		floating=False,
 		dockToMainWindow=("right", True),
 		initialWidth=540,
+		closeCommand=window_instance._shutdown,
 	)
 	ptr = omui.MQtUtil.findControl(ctrl)
 	if not ptr:

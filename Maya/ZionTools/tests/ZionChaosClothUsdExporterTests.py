@@ -159,7 +159,7 @@ class ZionChaosClothNamespaceTests(unittest.TestCase):
 		mesh = "|Render_Cape"
 		self.transforms = [mesh, "|Sim_Cape", "|Sim_Trim"]
 		self.members = {"Left": [mesh + ".f[0]"], "Right": [mesh + ".f[1]"], "Pin_Waist": [mesh + ".f[0]"]}
-		self.targets = {"Left": "Cape, Trim, Cape", "Right": ""}
+		self.targets = {"Left": "Cape", "Right": ""}
 		self.mc.getAttr.side_effect = lambda attr: self.targets[attr.split(".")[0]]
 		self.mc.attributeQuery.side_effect = lambda attr, node, **kwargs: node in self.targets
 		self.mc.ls.side_effect = lambda nodes=None, **kwargs: (
@@ -174,7 +174,7 @@ class ZionChaosClothNamespaceTests(unittest.TestCase):
 	def test_face_set_overrides_mesh_and_excludes_brushes(self):
 		"""普通笔刷不参与绑定，剩余面继承同名区块，显式空值为静态。"""
 		bindings, faces = EXPORTER._collect_skm_blocks(self._face_scene())
-		self.assertEqual(bindings, {"Left": ["Cape", "Trim"], "Right": [], "Cape": ["Cape"]})
+		self.assertEqual(bindings, {"Left": ["Cape"], "Right": [], "Cape": ["Cape"]})
 		self.assertEqual(faces["Cape"], ["|Render_Cape.f[2]"])
 
 	def test_render_face_sets_follow_scan_scope(self):
@@ -190,11 +190,11 @@ class ZionChaosClothNamespaceTests(unittest.TestCase):
 		self.assertEqual(set(scan["binding_sets"]), {"Left", "Right"})
 
 	def test_binding_input_checks_targets_before_write(self):
-		"""允许中英文逗号和多目标，拼错名称或只输入分隔符不能覆盖现有绑定。"""
+		"""禁止多个目标，拼错名称或只输入分隔符不能覆盖现有绑定。"""
 		keys = ["Cape", "Trim"]
-		self.assertEqual(EXPORTER._binding_input(" Trim，Cape, Trim ", keys), "Trim,Cape")
+		self.assertEqual(EXPORTER._binding_input(" Trim ", keys), "Trim")
 		self.assertEqual(EXPORTER._binding_input("  ", keys), "")
-		for value in ("Sim_Cape", "Cape,Missing", "， ,"):
+		for value in ("Sim_Cape", "Cape,Missing", "， ,", "Trim，Cape"):
 			with self.subTest(value=value), self.assertRaises(ValueError):
 				EXPORTER._binding_input(value, keys)
 
@@ -258,6 +258,9 @@ class ZionChaosClothNamespaceTests(unittest.TestCase):
 		with self.assertRaisesRegex(ValueError, r"Render_Cape.vtx\[5\].*Left.*Right"):
 			EXPORTER._collect_skm_blocks(scan)
 		self.targets["Right"] = "Trim, Cape"
+		with self.assertRaisesRegex(ValueError, "多个代理"):
+			EXPORTER._collect_skm_blocks(scan)
+		self.targets["Right"] = "Cape"
 		bindings, _ = EXPORTER._collect_skm_blocks(scan)
 		self.assertEqual(set(bindings["Right"]), set(bindings["Left"]))
 
@@ -328,14 +331,14 @@ class ZionChaosClothNamespaceTests(unittest.TestCase):
 		app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
 		win = ui_mod.ZionChaosClothWindow(EXPORTER, auto_scan=False)
 		try:
-			self.assertEqual(win.tabs.count(), 3)
+			self.assertEqual(win.tabs.count(), 5)
 			self.assertFalse(win._skm_mode)
 			self.assertFalse(win.grp_standalone_pairs.isHidden())
 			win._set_mode(True, rescan=False)
 			self.assertTrue(win._skm_mode)
 			self.assertEqual(win.btn_export.text(), "一键导出 USD + SKM FBX")
 			win.chk_export_fbx.setChecked(False)
-			self.assertEqual(win.btn_export.text(), "仅导出 OpenUSD (.usd / .usda)")
+			self.assertEqual(win.btn_export.text(), "仅导出 OpenUSD")
 
 			# 验证宽/窄窗口自适应抽屉切换与 CheckReport 填充
 			win.resize(500, 640)
@@ -362,7 +365,7 @@ class ZionChaosClothMaterialAndSkelTests(unittest.TestCase):
 			face_vertex_indices=sim_indices,
 			uvs=sim_uvs,
 			uv_interpolation="vertex",
-			patterns=[EXPORTER.ZionClothPatternSubset("UpperBody", [0, 1])],
+			patterns=[EXPORTER.ZionClothPatternSubset("UpperBody", [0, 1], proxy_id="2312355f3fed41c5b07bcf719a5fa246")],
 			weight_maps={"SimMask": [0.0, 0.5, 1.0, 0.25]},
 			skin_joints=["pelvis", "spine_01"],
 			skin_vertex_influences=[[(0, 0.8), (1, 0.2)], [(0, 1.0)], [(1, 1.0)], [(0, 0.5), (1, 0.5)]]
@@ -400,6 +403,7 @@ class ZionChaosClothMaterialAndSkelTests(unittest.TestCase):
 			text = out_usda.read_text(encoding="utf-8")
 
 		self.assertIn('def Scope "CA_TestCloth"', text)
+		self.assertIn('rel simPattern = [</CA_TestCloth/SimMesh/UpperBody>]', text)
 		self.assertIn('prepend apiSchemas = ["ClothRootAPI"]', text)
 		self.assertNotIn("SkelRoot", text)
 		self.assertIn('def Scope "Materials"', text)
@@ -418,6 +422,44 @@ class ZionChaosClothMaterialAndSkelTests(unittest.TestCase):
 		# SimMask 应自动映射为 MaxDistance
 		self.assertIn('float[] primvars:chaos:weightMap:MaxDistance', text)
 		self.assertNotIn('primvars:chaos:weightMap:SimMask', text)
+
+	def test_source_point_membership_ignores_face_order_and_winding(self):
+		encode = EXPORTER._encode_point_bindings
+		points = encode(4, [0, 1, 2, 1, 2, 3], ["Left", "Trim"])
+		self.assertEqual(points, encode(4, [3, 2, 1, 2, 0, 1], ["Trim", "Left"]))
+		self.assertTrue(points.endswith(";1:Left;2:Left|Trim;1:Trim"), points)
+		self.assertNotEqual(points.split(";")[2], encode(4, [0, 1, 3, 0, 2, 3], ["Left", "Trim"]).split(";")[2])
+		for corners, names in (([0, 1, 2], [None]), ([1, 2, 4], ["R"]), ([0, 0, 1], ["R"])):
+			with self.assertRaises(ValueError):
+				encode(4, corners, names)
+
+	def test_missing_skin_does_not_inherit_first_joint(self):
+		sim, render = self._build_two_tri_bundle()
+		for mesh in (sim, render):
+			mesh.skin_vertex_influences = [[(0, 1.0)], [], [(1, 1.0)], []]
+			_, width, indices, weights = EXPORTER._build_packed_skin_primvars(mesh)
+			self.assertEqual(width, 1)
+			self.assertEqual(indices, [0, 0, 1, 0])
+			self.assertEqual(weights, [1.0, 0.0, 1.0, 0.0])
+			mesh.skin_vertex_influences = [[], [], [], []]
+			self.assertIsNone(EXPORTER._build_packed_skin_primvars(mesh))
+
+	def test_identity_and_real_white_survive_alias_and_repeat_export(self):
+		sim, render = self._build_two_tri_bundle()
+		sim.patterns[0].proxy_id = "402DD79E-54D0-40A6-8118-618E459CD8BE"
+		sim.missing_weight_vertices = {"SimMask": {3}}
+		sim.weight_maps["SimMask"][3] = 1.0
+		render.patterns[0].explicit_sim_targets = ["UpperBody"]
+		with tempfile.TemporaryDirectory() as folder:
+			path = Path(folder) / "sample.usda"
+			for _ in range(2):
+				EXPORTER.export_cloth_bundle_to_usd(str(path), "CA_Test", sim, render, prefer_pxr=False)
+				text = path.read_text(encoding="utf-8")
+				self.assertIn('zion:proxyId = "402DD79E-54D0-40A6-8118-618E459CD8BE"', text)
+				self.assertIn('rel simPattern = [</CA_Test/SimMesh/UpperBody>]', text)
+				self.assertEqual(text.count('def GeomSubset "ZionMissing_MaxDistance"'), 1)
+				self.assertIn('indices = [3]', text.split('def GeomSubset "ZionMissing_MaxDistance"')[1])
+				self.assertEqual(sim.selections, [])
 
 	def test_default_material_and_unassigned_faces_emit_warnings_only(self):
 		"""默认材质与未分配材质面仅产生 WARNING，不阻断导出。"""
@@ -439,7 +481,8 @@ class ZionChaosClothSimOnlyTests(unittest.TestCase):
 		self.sim = EXPORTER.ZionClothMeshData(
 			"SimMesh", [(0, 0, 0), (1, 0, 0), (0, 1, 0), (1, 1, 0)], [3, 3], [0, 1, 2, 2, 1, 3],
 			[(0, 0), (1, 0), (0, 1), (1, 1)],
-			patterns=[EXPORTER.ZionClothPatternSubset("L", [0]), EXPORTER.ZionClothPatternSubset("R", [1])],
+			patterns=[EXPORTER.ZionClothPatternSubset("L", [0], proxy_id="497216ca0def40a0834cc145db9bfbe4"),
+				EXPORTER.ZionClothPatternSubset("R", [1], proxy_id="be06fbfed4a8458caff537fd09c287a1")],
 			weight_maps={"MaxDistance": [0, 1, 0, 1]}
 		)
 
@@ -451,17 +494,19 @@ class ZionChaosClothSimOnlyTests(unittest.TestCase):
 		EXPORTER.export_cloth_bundle_to_usd(self.path, "Cloth", self.sim, render, prefer_pxr=False)
 		usd = self.path.read_text(encoding="utf-8")
 		self.assertIn('def Mesh "RenderMesh"', usd)
+		self.assertIn('zion:clothMode = "Standalone"', usd)
 		self.assertNotIn('def Scope "ClothBindings"', usd)
 
 	def test_ascii_exports_only_sim_and_relationships(self):
 		self.sim.skin_joints = ["root"]
 		self.sim.skin_vertex_influences = [[(0, 1.0)]] * 4
 		EXPORTER.export_cloth_bundle_to_usd(self.path, "Cloth", self.sim, None,
-			prefer_pxr=False, skm_bindings={"Outer": ["L", "R"], "L": []})
+			prefer_pxr=False, skm_bindings={"Outer": ["L"], "L": []})
 		usd = self.path.read_text(encoding="utf-8")
 		self.assertNotIn("RenderMesh", usd)
+		self.assertIn('zion:clothMode = "SimOnly"', usd)
 		self.assertIn('def Scope "ClothBindings"', usd)
-		self.assertIn('rel chaos:simTarget = [</Cloth/SimMesh/L>, </Cloth/SimMesh/R>]', usd)
+		self.assertIn('rel chaos:simTarget = [</Cloth/SimMesh/L>]', usd)
 		self.assertIn('rel chaos:simTarget = []', usd)
 		self.assertIn('primvars:chaos:weightMap:MaxDistance', usd)
 		self.assertIn('primvars:skel:jointIndices = [0, 0, 0, 0]', usd)
@@ -472,13 +517,31 @@ class ZionChaosClothSimOnlyTests(unittest.TestCase):
 		for enabled, renames, expected in ((False, None, "SimMask"), (True, {"SimMask": "Custom"}, "Custom"), (True, None, "MaxDistance")):
 			with self.subTest(expected=expected):
 				EXPORTER.export_cloth_bundle_to_usd(self.path, "Cloth", self.sim, None,
-					prefer_pxr=False, skm_bindings={"Outer": ["L", "R"]},
+					prefer_pxr=False, skm_bindings={"Outer": ["L"]},
 					apply_standard_weight_aliases=enabled, weight_map_renames=renames)
 				self.assertIn("primvars:chaos:weightMap:" + expected, self.path.read_text(encoding="utf-8"))
 				self.sim.weight_maps["SimMask"] = self.sim.weight_maps.pop(expected)
 
+	def test_invalid_proxy_and_partition_stop_before_writing(self):
+		for identity, faces, code in (
+			(None, [1], "INVALID_PROXY_ID"),
+			("497216CA-0DEF-40A0-834C-C145DB9BFBE4", [1], "DUPLICATE_PROXY_ID"),
+			("be06fbfed4a8458caff537fd09c287a1", [0], "INVALID_SIM_PATTERN"),
+			("be06fbfed4a8458caff537fd09c287a1", [2], "INVALID_SIM_PATTERN"),
+		):
+			self.sim.patterns[1].proxy_id = identity
+			self.sim.patterns[1].face_indices = faces
+			with self.subTest(code=code), self.assertRaisesRegex(ValueError, code):
+				EXPORTER.export_cloth_bundle_to_usd(self.path, "Cloth", self.sim, None,
+					prefer_pxr=False, skm_bindings={"Outer": ["L"]})
+			self.assertFalse(self.path.exists())
+		self.sim.patterns.pop()
+		with self.assertRaisesRegex(ValueError, "INCOMPLETE_SIM_PATTERNS"):
+			EXPORTER.export_cloth_bundle_to_usd(self.path, "Cloth", self.sim, None,
+				prefer_pxr=False, skm_bindings={"Outer": ["L"]})
+
 	def test_invalid_bindings_block_export(self):
-		for bindings in ({}, {"Left": ["Missing"]}, {"B": ["L"], "b": ["R"]}, {"None": []}):
+		for bindings in ({}, {"Left": []}, {"Left": ["Missing"]}, {"B": ["L"], "b": ["R"]}, {"None": []}):
 			with self.subTest(bindings=bindings), self.assertRaises(ValueError):
 				EXPORTER.export_cloth_bundle_to_usd(self.path, "Cloth", self.sim, None,
 					prefer_pxr=False, skm_bindings=bindings)
@@ -495,17 +558,55 @@ class ZionChaosClothSimOnlyTests(unittest.TestCase):
 		self.assertEqual(fbx.read_bytes(), previous)
 
 
-def _maya_smoke():
-	"""在独立 Maya 进程创建临时蒙皮模型，验证同材质三组面集、两种 USD 后端和 FBX 回读。"""
+def _maya_multi_part_sample(folder):
+	"""合并同骨架网格时，源点按部件编号。交替的同目标面集覆盖共享边界和长字符串。"""
+	from maya import cmds as mc
+	mc.file(new=True, force=True)
+	root = mc.joint(name="root")
+	child = mc.joint(name="arm", position=(1, 0, 0))
+	for node, sx, sy in (("Coat", 128, 4), ("Body", 8, 4), ("Sim_Front", 4, 3)):
+		mc.polyPlane(name=node, sx=sx, sy=sy, ch=False)
+		skin = mc.skinCluster([root, child], node, tsb=True)[0]
+		mc.skinPercent(skin, node + ".vtx[*]", transformValue=[(root, .75), (child, .25)])
+	mc.group("Body", "Coat", name="SK_Hero_LOD0")
+	for index in range(8):
+		mc.select(["Coat.f[%d]" % face for face in range(index, 512, 8)], replace=True)
+		EXPORTER.create_quick_render_face_set("Panel_%02d" % index, "Front", ["Front"])
+	path = Path(folder) / "CA_Multi.usda"
+	EXPORTER.export_maya_cloth_to_usd(str(path), "CA_Multi", skm_mode=True,
+		scope={"root": "|SK_Hero_LOD0", "nodes": ["|Sim_Front"]})
+	for node in ("Coat", "Body"):
+		assert not mc.attributeQuery(EXPORTER._POINT_BINDING_ATTR, node=node, exists=True)
+	mc.file(new=True, force=True)
+	mc.file(path.with_suffix(".fbx").as_posix(), i=True, type="FBX", prompt=False)
+	for node, count in (("Coat", 645), ("Body", 45)):
+		fn, _ = EXPORTER._mesh_fn(node)
+		assert fn.numVertices == count
+		labels = [None] * fn.numPolygons
+		for name in mc.ls("ZionCloth_*", type="objectSet"):
+			for item in mc.ls(mc.sets(name, query=True), flatten=True):
+				if item.startswith(node + ".f["):
+					labels[int(item.split("[")[-1][:-1])] = name[len("ZionCloth_"):]
+		text = mc.getAttr(node + "." + EXPORTER._POINT_BINDING_ATTR)
+		assert text == EXPORTER._encode_point_bindings(count, list(fn.getVertices()[1]), labels)
+		if node == "Coat":
+			assert len(text) > 4096 and "|" in text
+		else:
+			assert text.endswith(";45:Body")
+	return path
+
+
+def _maya_smoke(samples_dir=None):
+	"""在独立 Maya 进程创建临时蒙皮模型，验证同材质四组面集和重叠源点、两种 USD 后端和 FBX 回读。"""
 	from maya import cmds as mc
 	mc.loadPlugin("fbxmaya")
 	mc.loadPlugin("mayaUsdPlugin")
 	from pxr import Usd
 
 	panels = []
-	for index in range(3):
+	for offset in (0, 2, 4, 6):
 		panel = mc.polyPlane(sx=1, sy=1, ch=False, cuv=0)[0]
-		mc.move(index * 2, 0, 0, panel)
+		mc.move(offset, 0, 0, panel)
 		panels.append(panel)
 	mesh = mc.polyUnite(*panels, ch=False, name="Render_Cape")[0]
 	sim_l = mc.polyPlane(name="Sim_L", sx=1, sy=1, ch=False)[0]
@@ -519,7 +620,7 @@ def _maya_smoke():
 	mc.polyColorSet(sim_l, create=True, colorSet="SimMask", representation="RGB")
 	mc.polyColorSet(sim_l, currentColorSet=True, colorSet="SimMask")
 	mc.polyColorPerVertex(sim_l + ".vtx[*]", rgb=(0.5, 0.5, 0.5))
-	bindings = {"Sel_Left": ["L"], "Sel_Right": ["L", "R"], "Sel_Static": []}
+	bindings = {"Sel_Left": ["L"], "Sel_Trim": ["R"], "Sel_Static": [], "Sel_Right": ["R"]}
 	for index, (name, targets) in enumerate(bindings.items()):
 		mc.sets(mesh + ".f[%d]" % index, name=name)
 		mc.addAttr(name, longName="zionSimTargets", dataType="string")
@@ -530,20 +631,36 @@ def _maya_smoke():
 		mc.select(mesh, sim_l, sim_r, replace=True)
 		EXPORTER.export_maya_cloth_to_usd(str(path), "CA_Test", only_selected=True, skm_mode=True)
 		assert mc.ls(selection=True) == [mesh, sim_l, sim_r]
-		assert mc.polyEvaluate(mesh, face=True) == 3
+		assert mc.polyEvaluate(mesh, face=True) == 4
+		assert not mc.attributeQuery(EXPORTER._POINT_BINDING_ATTR, node=mesh, exists=True)
 		scan = EXPORTER.scan_maya_cloth_scene(skm_mode=True)
 		assert scan["render_face_sets"] == sorted(bindings), scan["render_face_sets"]
 		sim = EXPORTER._extract_maya_combined_mesh(scan["sim_entries"], "SimMesh", True,
 			color_set_weight_names=scan["weight_color_sets"], check_sim_skin=True)
+		# 缺失行必须和真正的首骨骼满权重分开编码。
+		sim.skin_vertex_influences[0] = []
+		sim.skin_vertex_influences[1] = [(0, 1.0)]
 		ascii_path = str(Path(folder) / "CA_Ascii.usda")
 		EXPORTER.export_cloth_bundle_to_usd(ascii_path, "CA_Test", sim, None, skm_bindings=bindings, prefer_pxr=False)
-		for usd in (str(path), ascii_path):
+		binary = str(Path(folder) / "CA_Binary.usdc")
+		EXPORTER.export_cloth_bundle_to_usd(binary, "CA_Test", sim, None, skm_bindings=bindings)
+		assert Path(binary).read_bytes()[:8] == b"PXR-USDC"
+		for usd in (str(path), ascii_path, binary):
 			stage = Usd.Stage.Open(usd)
 			cloth = stage.GetDefaultPrim()
+			assert cloth.GetAttribute("zion:clothMode").Get() == "SimOnly"
 			assert not cloth.GetChild("RenderMesh")
 			assert not cloth.GetChild("Materials")
-			assert "SimMeshDataAPI" in Path(usd).read_text(encoding="utf-8")
-			assert len(cloth.GetChild("SimMesh").GetAttribute("primvars:skel:jointWeights").Get()) == 16
+			geo = cloth.GetChild("SimMesh")
+			assert "SimMeshDataAPI" in str(geo.GetMetadata("apiSchemas"))
+			assert list(geo.GetChild("ZionMissing_MaxDistance").GetAttribute("indices").Get()) == [4, 5, 6, 7]
+			for key, node in (("L", sim_l), ("R", sim_r)):
+				assert geo.GetChild(key).GetAttribute("zion:proxyId").Get() == mc.ls(node, uuid=True)[0]
+			weights = geo.GetAttribute("primvars:skel:jointWeights").Get()
+			assert len(weights) == 16
+			if usd != str(path):
+				assert list(weights[:4]) == [0.0, 0.0, 1.0, 0.0], weights
+				assert geo.GetAttribute("primvars:skel:jointIndices").Get()[2] == 0
 			assert list(cloth.GetChild("SimMesh").GetAttribute("primvars:chaos:weightMap:MaxDistance").Get()) == [0.5] * 4 + [1.0] * 4
 			for name, targets in bindings.items():
 				rel = cloth.GetChild("ClothBindings").GetChild(name).GetRelationship("chaos:simTarget")
@@ -551,8 +668,8 @@ def _maya_smoke():
 
 		# 在同一场景切回独立 CA，面集属性不应取代原有的网格配对和材质分区。
 		mc.addAttr(mesh, longName="zionSimTargets", dataType="string")
-		mc.setAttr(mesh + ".zionSimTargets", "L,R", type="string")
-		for name, components in (("ClothA", ".f[0:1]"), ("ClothB", ".f[2]")):
+		mc.setAttr(mesh + ".zionSimTargets", "L", type="string")
+		for name, components in (("ClothA", ".f[0:1]"), ("ClothB", ".f[2:3]")):
 			shader = mc.shadingNode("lambert", asShader=True, name=name)
 			group = mc.sets(renderable=True, noSurfaceShader=True, empty=True, name=name + "SG")
 			mc.connectAttr(shader + ".outColor", group + ".surfaceShader")
@@ -563,36 +680,96 @@ def _maya_smoke():
 		assert not standalone.with_suffix(".fbx").exists()
 		stage = Usd.Stage.Open(str(standalone))
 		cloth = stage.GetDefaultPrim()
+		assert cloth.GetAttribute("zion:clothMode").Get() == "Standalone"
 		assert not cloth.GetChild("ClothBindings")
 		render = cloth.GetChild("RenderMesh")
 		assert not render.GetAttribute("primvars:st")
-		assert len(render.GetAttribute("primvars:skel:jointWeights").Get()) == 24
+		assert render.GetChild("Cape").GetRelationship("simPattern").GetTargets() == render.GetChild("Cape").GetRelationship("chaos:simTarget").GetTargets()
+		assert len(render.GetAttribute("primvars:skel:jointWeights").Get()) == 32
 		assert len(cloth.GetChild("SimMesh").GetAttribute("primvars:skel:jointWeights").Get()) == 16
 		assert [str(t) for t in render.GetChild("Cape").GetRelationship("chaos:simTarget").GetTargets()] == [
-			"/CA_Test/SimMesh/L", "/CA_Test/SimMesh/R"]
-		for name, indices in (("ClothA", [0, 1, 2, 3]), ("ClothB", [4, 5])):
+			"/CA_Test/SimMesh/L"]
+		for name, indices in (("ClothA", [0, 1, 2, 3]), ("ClothB", [4, 5, 6, 7])):
 			subset = render.GetChild("Mat_" + name)
 			assert list(subset.GetAttribute("indices").Get()) == indices
 			assert list(map(str, subset.GetRelationship("material:binding").GetTargets())) == ["/CA_Test/Materials/" + name]
 
+		# 仅高模有同名图时，代理保留原始缺失标记。
+		mc.polyColorSet(mesh, create=True, colorSet="MaxDistance", representation="RGB")
+		mc.polyColorSet(mesh, currentColorSet=True, colorSet="MaxDistance")
+		mc.polyColorPerVertex(mesh + ".vtx[*]", rgb=(0, 0, 0))
+		mc.polyColorPerVertex(mesh + ".vtx[4:7]", rgb=(.75, .75, .75))
+		report = EXPORTER.inspect_cloth_scene(EXPORTER.scan_maya_cloth_scene(skm_mode=True), skm_mode=True)
+		assert not [str(i) for i in report["issues"] if i.severity == "ERROR"], report["log"]
+		baked = report["sim_data"]
+		assert baked.weight_maps["MaxDistance"] == [.5] * 4 + [1.] * 4, baked.weight_maps
+		assert set(baked.missing_weight_vertices["MaxDistance"]) == {4, 5, 6, 7}
+		before = mc.ls(sim_l, uuid=True)[0]
+		renamed = mc.rename(sim_l, "Sim_NewName")
+		duplicate = mc.duplicate(renamed, name="Sim_Copy")[0]
+		changed = EXPORTER._extract_maya_combined_mesh([("NewName", renamed), ("Copy", duplicate)], "SimMesh", True)
+		assert changed.patterns[0].proxy_id == before and changed.patterns[1].proxy_id != before
+		# 两个四边面沿 UV 分开。共享边上一个点手绘白色，另一个点未绘制。
+		seam = mc.polyPlane(name="Sim_Seam", sx=2, sy=1, ch=False)[0]
+		fn, _ = EXPORTER._mesh_fn(seam)
+		fn.clearUVs()
+		fn.setUVs([0, .4, .4, 0, .6, 1, 1, .6], [0, 0, 1, 1] * 2)
+		fn.assignUVs([4, 4], list(range(8)))
+		mc.polyColorSet(seam, create=True, colorSet="MaxDistance", representation="RGB")
+		mc.polyColorSet(seam, currentColorSet=True, colorSet="MaxDistance")
+		mc.polyColorPerVertex(seam + ".vtx[1]", rgb=(1, 1, 1))
+		mc.skinCluster([root, child], seam, tsb=True)
+		unwelded = EXPORTER._extract_maya_combined_mesh([("Seam", seam)], "SimMesh", True,
+			color_set_weight_names=["MaxDistance"])
+		pairs = unwelded.sewings["UVSeams"]
+		assert len(pairs) == 2 and len(unwelded.points) == 8, pairs
+		missing = unwelded.missing_weight_vertices["MaxDistance"]
+		assert {a for a, b in pairs} == {1, 4}, pairs
+		for a, b in pairs:
+			assert (a in missing) == (b in missing) == (a == 4), missing
+			assert unwelded.skin_vertex_influences[a] == unwelded.skin_vertex_influences[b]
+		sewn = Path(folder) / "CA_Seam.usdc"
+		EXPORTER.export_cloth_bundle_to_usd(str(sewn), "CA_Seam", unwelded, None, skm_bindings={"Sleeve": ["Seam"]})
+		stage = Usd.Stage.Open(str(sewn))
+		subset = stage.GetDefaultPrim().GetChild("SimMesh").GetChild("ZionMissing_MaxDistance")
+		assert set(subset.GetAttribute("indices").Get()) == missing
+		del subset, stage
 		mc.file(new=True, force=True)
 		mc.file(path.with_suffix(".fbx").as_posix(), i=True, type="FBX", prompt=False)
 		assert len(mc.ls(type="skinCluster")) == 1
 		assert set(mc.ls(type="joint")) == {"root", "child"}
-		assert mc.polyEvaluate(mesh, face=True) == 6 and mc.polyEvaluate(mesh, uvcoord=True) == 0
+		assert mc.polyEvaluate(mesh, vertex=True) == 16
+		attr = mc.getAttr(mesh + "." + EXPORTER._POINT_BINDING_ATTR)
+		fn, _ = EXPORTER._mesh_fn(mesh)
+		blocks = [key for key in bindings for _ in range(2)]
+		assert attr == EXPORTER._encode_point_bindings(16, list(fn.getVertices()[1]), blocks), attr
+		assert mc.pointPosition(mesh + ".vtx[0]", world=True) != mc.pointPosition(mesh + ".vtx[12]", world=True)
+		assert mc.polyEvaluate(mesh, face=True) == 8 and mc.polyEvaluate(mesh, uvcoord=True) == 0
 		assert not mc.polyColorSet(mesh, query=True, allColorSets=True)
 		for index, name in enumerate(bindings):
 			members = mc.sets("ZionCloth_" + name, query=True)
 			assert mc.ls(members, flatten=True) == [mesh + ".f[%d]" % i for i in (index * 2, index * 2 + 1)]
+		multi = _maya_multi_part_sample(folder)
+		if samples_dir:
+			# 只在回读成功后保存整套样本，避免覆盖其他角色的源文件。
+			import shutil
+			destination = Path(samples_dir)
+			destination.mkdir(parents=True, exist_ok=False)
+			for source in (standalone, path, path.with_suffix(".fbx"), multi, multi.with_suffix(".fbx"), Path(ascii_path), Path(binary)):
+				shutil.copyfile(source, destination / source.name)
 	print("Maya standalone CA and Sim Only USD + FBX smoke OK")
 
 
 if __name__ == "__main__":
-	if sys.argv[1:] == ["--maya-smoke"] and Path(sys.executable).stem.lower() == "mayapy":
+	if sys.argv[1:2] == ["--maya-smoke"] and Path(sys.executable).stem.lower() == "mayapy":
+		import argparse
+		parser = argparse.ArgumentParser()
+		parser.add_argument("--samples-dir", help="新建目录以保留供 UE 的 -ZionClothSamples 使用的样本")
+		args = parser.parse_args(sys.argv[2:])
 		import maya.standalone
 		maya.standalone.initialize(name="python")
 		try:
-			_maya_smoke()
+			_maya_smoke(args.samples_dir)
 		finally:
 			maya.standalone.uninitialize()
 	else:

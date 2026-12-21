@@ -10,12 +10,27 @@ BlackBlade Studio 的 DCC 工具集。GitHub Releases 仅分发 Maya 核心包�
 2. 用「单选预览」检查动作。默认 Keep 保持绑定根部，Copy 会传递源 root 运动。
 3. 用「多选导出」处理选中项，或用「批量导出」处理目录内全部动画。选择单独的输出目录，导出 Maya ASCII 或 FBX。发现同名文件时会停止，避免覆盖。
 
-## 角色布料导出
+## 角色布料代理与导出
 
-在 Maya 中打开 **ZionTools → 全部工具分类 → 绑定 → 角色分块布料USD导出工具**。查看 [美术速查卡](Maya/ZionTools/docs/ZionClothGuide.md)，也可在导出窗口内直接打开。速查卡随核心包分发。
+在 Maya 中打开 **ZionTools → 全部工具分类 → 绑定 → 角色分块布料USD导出工具**。用右上角「速查卡」查看随核心包分发的[美术操作指南](Maya/ZionTools/docs/ZionClothGuide.md)。
 
-- 默认保留独立 CA，按网格配对，USD 包含模拟与渲染几何、材质分区和可用的 UsdSkel 蒙皮。
-- 1.4.0 支持仅模拟 CA + 完整 SKM。导出配套 USD 和 FBX，在包含 CL 20759 的工程中通过 SKM 的 Clothing 面板应用。可在同一材质 Section 内用多个 Maya 面集指定目标。
+- **代理制作**。从高模选面创建并绑定，或接入手工代理。可预览蒙皮传递、减面、重拓扑、贴合、法线偏移、距离和 UV，支持初始备份恢复。
+- **分区绑定**。模式 A 使用带渲染网格和模拟代理的独立 CA。模式 B 交付纯模拟 CA 和完整 SKM。每个面集选择一个代理或纯蒙皮。配套 FBX 的 `zionClothPointsV1` 经原生源点映射支持单 Section。跨目标合点会阻止绑定。SKM 编辑器可为手工 LOD1 继承和修正分区。
+- **物理材质**。从 Cloth Atlas 的 8 类 90 种预设中为整片代理选材，支持美术微调和高级精确值。项目插件将 USD 数据接入原生 Fabric 与权重图。
+- **权重绘制**。固定边与拓扑渐变、局部编辑、镜像、跨代理插值、锁定、热力图和图层备份。旧版 SimMask 按代理继承。导出器为每个模拟版片写入 `zion:proxyId`，模拟权重直接在代理上制作。项目 WeightMap 节点及笔刷支持遮罩、隔离、恢复跟随 Maya 和复制 USD 值为本地覆盖。
+- **体检导出**。USD 与配套 SKM FBX 共用体检逻辑，按角色和交付文件比对返修范围。导出后保存 Maya 文件，可保留本次记录。
+
+在仓库根目录用下列命令运行真实 Maya 2027 的临时场景回归。每个用例集使用独立进程，不连接当前交互场景。需要 MayaUSD 和 FBX 插件。
+
+```powershell
+$env:QT_QPA_PLATFORM = 'offscreen'
+Get-ChildItem Maya/ZionTools/tests/Zion*Cloth*Tests.py | ForEach-Object {
+    & 'C:\Program Files\Autodesk\Maya2027\bin\mayapy.exe' -B $_.FullName --maya-smoke
+    if ($LASTEXITCODE) { throw $_.Name }
+}
+```
+
+为导出测试附加 `--samples-dir <新目录>` 可在回读通过后保留独立 CA、纯模拟 CA、重合布片和多网格的配套 FBX，供 UE 自动化的 `-ZionClothSamples` 使用。只在 `ZionChaosClothUsdExporterTests.py --maya-smoke` 上使用这个参数。
 
 ## 插片毛发工具 (HairCard)
 
