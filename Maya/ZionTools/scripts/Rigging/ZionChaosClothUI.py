@@ -1315,7 +1315,7 @@ class ZionChaosClothWindow(QtWidgets.QDialog):
 				active_row = i
 			faces = mc.polyEvaluate(node, triangle=True)
 			layers = set(mc.polyColorSet(node, query=True, allColorSets=True) or [])
-			skins = [h for h in (mc.listHistory(node, pdo=True) or []) if mc.nodeType(h) == "skinCluster"]
+			skins = [h for h in self.exp._mesh_history(node, mc) if mc.nodeType(h) == "skinCluster"]
 			problems = [r for r in self._report.get("rows", []) if r["status"] == "ERROR" and
 				(any(c.partition(".")[0] == node for c in r.get("components", [])) or block_name in r.get("actual", "").split(","))]
 			weight = "已赋权" if layers.intersection({"SimMask", "MaxDistance"}) else "待赋权"

@@ -124,10 +124,27 @@ def _copy_mesh(source, name, parent=None):
     return out
 
 
+def _history(node):
+    mc = _cmds()
+    targets = []
+    try:
+        targets.append(_mesh(node)[1])
+    except Exception:
+        pass
+    targets.append(node)
+    seen = set()
+    result = []
+    for target in targets:
+        for item in (mc.listHistory(target, pruneDagObjects=True) or []):
+            if item not in seen:
+                seen.add(item)
+                result.append(item)
+    return result
+
+
 def _skin(node):
     mc = _cmds()
-    skins = [n for n in (mc.listHistory(node, pruneDagObjects=True) or [])
-             if mc.nodeType(n) == "skinCluster"]
+    skins = [n for n in _history(node) if mc.nodeType(n) == "skinCluster"]
     if len(skins) > 1:
         raise ValueError("%s 的蒙皮来源不唯一，请先整理蒙皮历史。" % node)
     return skins[0] if skins else ""
@@ -280,7 +297,7 @@ def _initial(obj):
 
 def _simple_history(obj):
     mc = _cmds()
-    for item in mc.listHistory(obj, pruneDagObjects=True) or []:
+    for item in _history(obj):
         if mc.nodeType(item) != "skinCluster" and mc.objectType(item, isAType="geometryFilter"):
             raise ValueError("检测到额外变形器 %s，请先复制为简单代理。" % item)
 

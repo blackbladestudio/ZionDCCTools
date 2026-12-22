@@ -471,6 +471,79 @@ class ZionChaosClothMaterialAndSkelTests(unittest.TestCase):
 		self.assertEqual(codes.get("RENDER_UNASSIGNED_MATERIAL_FACES"), "WARNING")
 
 
+class ZionChaosClothExtensionTests(unittest.TestCase):
+
+	def test_compact_index_and_face_ranges(self):
+		self.assertEqual(
+			EXPORTER._compact_index_ranges("|Body", [0, 1, 2, 5, 7, 8, 5]),
+			["|Body.f[0:2]", "|Body.f[5]", "|Body.f[7:8]"],
+		)
+		self.assertEqual(EXPORTER._compact_index_ranges("|Body", []), [])
+		self.assertEqual(
+			EXPORTER._compact_face_ranges(["|B.f[2]", "|A.f[1]", "|A.f[0]", "|B.f[3]", "|Other"]),
+			["|Other", "|A.f[0:1]", "|B.f[2:3]"],
+		)
+
+	def test_mesh_history_reads_shape_when_transform_empty(self):
+		mc = MagicMock()
+		mc.listRelatives.return_value = ["|Mesh|MeshShape"]
+		mc.listHistory.side_effect = lambda target, **kwargs: ["skinCluster1"] if target == "|Mesh|MeshShape" else []
+		self.assertEqual(EXPORTER._mesh_history("|Mesh", mc), ["skinCluster1"])
+
+	def test_active_sim_blocks_validation_and_filtering(self):
+		mc = MagicMock()
+		mc.undoInfo.return_value = False
+		om2 = ModuleType("maya.api.OpenMaya")
+		om2.MGlobal = MagicMock()
+		maya = ModuleType("maya")
+		maya.cmds = mc
+		maya.api = ModuleType("maya.api")
+		maya.api.OpenMaya = om2
+		base_scan = {
+			"scope_issues": [],
+			"selection_sets": [],
+			"weight_color_sets": [],
+			"sim_entries": [("Skirt", "|Sim_Skirt"), ("Cape", "|Sim_Cape")],
+			"render_entries": [("Body", "|Body")],
+			"scene_unit": "cm",
+		}
+		with patch.dict(sys.modules, {
+			"maya": maya, "maya.cmds": mc, "maya.api": maya.api, "maya.api.OpenMaya": om2
+		}):
+			# 非模式 B 阻断
+			rep_a = EXPORTER.inspect_cloth_scene(base_scan, skm_mode=False, active_sim_blocks=["Cape"])
+			self.assertIn("ACTIVE_SIM_BLOCKS_MODE", {i.code for i in rep_a["issues"] if i.severity == "ERROR"})
+
+			# 未知区块阻断
+			rep_missing = EXPORTER.inspect_cloth_scene(base_scan, skm_mode=True, active_sim_blocks=["Missing"])
+			self.assertIn("UNKNOWN_ACTIVE_SIM_BLOCK", {i.code for i in rep_missing["issues"] if i.severity == "ERROR"})
+
+			# 仅保留 Skirt，非激活区块写显式空目标（纯蒙皮）
+			dummy_sim = EXPORTER.ZionClothMeshData(
+				prim_name="SimMesh",
+				points=[(0.0, 0.0, 0.0), (1.0, 0.0, 0.0), (0.0, 0.0, 1.0)],
+				face_vertex_counts=[3],
+				face_vertex_indices=[0, 1, 2],
+				uvs=[(0.0, 0.0), (1.0, 0.0), (0.0, 1.0)],
+				uv_interpolation="vertex",
+				patterns=[EXPORTER.ZionClothPatternSubset("Skirt", [0])],
+			)
+			fake_bindings = {"Cloth_Skirt": ["Skirt"], "Cloth_Cape": ["Cape"]}
+			fake_faces = {"Cloth_Skirt": ["|Body.f[0]"], "Cloth_Cape": ["|Body.f[1]"]}
+			with patch.object(EXPORTER, "_sim_source_issues", return_value=[]), \
+				 patch.object(EXPORTER, "_extract_maya_combined_mesh", return_value=dummy_sim) as extract_mock, \
+				 patch.object(EXPORTER, "_collect_skm_blocks", return_value=(fake_bindings, fake_faces)), \
+				 patch.object(EXPORTER, "validate_cloth_export_bundle", return_value=[]), \
+				 patch.object(EXPORTER, "_fbx_fingerprint", return_value=("fp", [])), \
+				 patch.object(EXPORTER, "_locate_issues"), \
+				 patch.object(EXPORTER, "build_cloth_check_rows", return_value=[]):
+				rep = EXPORTER.inspect_cloth_scene(base_scan, skm_mode=True, active_sim_blocks=["Skirt"])
+		extract_mock.assert_called_once()
+		self.assertEqual(extract_mock.call_args[0][0], [("Skirt", "|Sim_Skirt")])
+		self.assertEqual(rep["bindings"], {"Cloth_Skirt": ["Skirt"], "Cloth_Cape": []})
+		self.assertFalse([i for i in rep["issues"] if i.severity == "ERROR"])
+
+
 class ZionChaosClothSimOnlyTests(unittest.TestCase):
 
 	def setUp(self):

@@ -582,7 +582,8 @@ class _WeightEditor:
         self.info = self._label("")
         box.addWidget(self.info)
         window.btn_paint_vcol = self._button("顶点色笔刷", self._brush)
-        self._row(box, self._button("权重热力图", self._heat), window.btn_paint_vcol)
+        self._row(box, self._button("权重热力图", self._heat), self._button("全部代理热力图", self._heat_all))
+        box.addWidget(window.btn_paint_vcol)
         box.addWidget(self._label("图层读取 R 通道。首次补齐 MaxDistance 自动继承 SimMask。"))
 
         box = self._group("固定边与自动渐变")
@@ -598,6 +599,7 @@ class _WeightEditor:
         box.addWidget(self._label("拖动圆点调节过渡。固定边写 0，最外圈写 1，其他区域不变。"))
         window.btn_new_pin = self._button("创建 Pin 并写入 MaxDistance", self._pin, True)
         box.addWidget(window.btn_new_pin)
+        box.addWidget(self._button("按外层遮挡自动生成固定与渐变", self._occlusion_pin))
         box.addWidget(self._button("按当前选区重新生成渐变", self._apply_ramp))
 
         box = self._group("局部编辑")
@@ -804,6 +806,28 @@ class _WeightEditor:
         title = self.node.rsplit("|", 1)[-1] + " / " + self._name()
         self.heat = _heat_map(self.window, title, points, triangles, values, _locks(self.node, fn, self._name()))
 
+    def _heat_all(self):
+        import maya.api.OpenMaya as om
+        layer_name = self._name()
+        entries = self.scan.get("sim_entries", [])
+        if not entries:
+            raise ValueError("当前范围没有可显示的模拟代理。")
+        all_points, all_triangles, all_weights, all_locked = [], [], [], set()
+        count = 0
+        for _, path in entries:
+            node, shape = _mesh(path)
+            fn = _fn(shape)
+            offset = len(all_points)
+            all_points.extend((p.x, p.y, p.z) for p in fn.getPoints(om.MSpace.kWorld))
+            indices = list(fn.getTriangles()[1])
+            all_triangles.extend((a + offset, b + offset, c + offset)
+                                 for a, b, c in zip(indices[::3], indices[1::3], indices[2::3]))
+            all_weights.extend(_read(fn, layer_name, required=False))
+            all_locked.update(i + offset for i in _locks(node, fn, layer_name))
+            count += 1
+        title = "全部代理 (%d) / %s" % (count, layer_name)
+        self.heat_all = _heat_map(self.window, title, all_points, all_triangles, all_weights, all_locked)
+
     def _pin(self):
         _selection(self.node)
         short = self.node.rsplit("|", 1)[-1].rsplit(":", 1)[-1]
@@ -813,6 +837,31 @@ class _WeightEditor:
             created, count = create_pin(self.node, name.strip(), self.rings.value(), self.curve.values)
             self.layer.setCurrentText(_DEFAULT)
             return self._changed("已创建 %s，写入 %d 个顶点。" % (created, count), True)
+
+    def _occlusion_pin(self):
+        if __package__:
+            from . import ZionClothOcclusionPin
+        else:
+            import ZionClothOcclusionPin
+        summary = ZionClothOcclusionPin.apply_occlusion_pin(
+            self.node,
+            close_rings=1,
+            margin_rings=1,
+            transition_rings=self.rings.value(),
+            curve=self.curve.values,
+            smooth_iterations=8,
+            smooth_strength=0.6,
+        )
+        self.layer.setCurrentText(_DEFAULT)
+        return self._changed(
+            "已按遮挡更新 %s：固定 %d / 过渡 %d / 自由 %d 点。" % (
+                summary["set_name"],
+                summary["pinned_count"],
+                summary["transition_count"],
+                summary["free_count"],
+            ),
+            True,
+        )
 
     def _apply_ramp(self):
         node, shape, indices = _selection(self.node)

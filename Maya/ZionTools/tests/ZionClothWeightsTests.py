@@ -37,6 +37,11 @@ class ClothWeightTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             weights._clamp(float("nan"))
 
+    def test_occlusion_pin_package_import(self):
+        from Rigging import ZionClothOcclusionPin as occ_pin
+        for fn_name in ("apply_occlusion_pin", "detect_occluded_vertices", "collect_static_occluders"):
+            self.assertTrue(callable(getattr(occ_pin, fn_name)), fn_name)
+
     @unittest.skipIf(_SMOKE, "Qt 使用单独的进程")
     def test_qt_offscreen(self):
         os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
@@ -80,6 +85,19 @@ class ClothWeightTests(unittest.TestCase):
             app.processEvents()
             self.assertFalse(heat.grab().isNull())
             heat.close()
+            # 校验新按钮存在且「按外层遮挡自动生成固定与渐变」正确调用 apply_occlusion_pin
+            window.current_sim = lambda: sim
+            all_buttons = {b.text(): b for b in editor.page.findChildren(qt.QPushButton)}
+            self.assertIn("全部代理热力图", all_buttons)
+            self.assertIn("按外层遮挡自动生成固定与渐变", all_buttons)
+            from Rigging import ZionClothOcclusionPin as occ_pin
+            fake_summary = {"set_name": "Pin_Front", "pinned_count": 2, "transition_count": 1, "free_count": 3}
+            with patch.object(occ_pin, "apply_occlusion_pin", return_value=fake_summary) as occ_mock:
+                all_buttons["按外层遮挡自动生成固定与渐变"].click()
+                occ_mock.assert_called_once()
+                self.assertEqual(occ_mock.call_args[0][0], sim)
+                self.assertIn("Pin_Front", window._set_status.call_args[0][0])
+                self.assertEqual(editor.layer.currentText(), "MaxDistance")
         window.close()
 
 
@@ -261,6 +279,9 @@ class MayaWeightTests(unittest.TestCase):
         click("权重热力图")
         self.assertFalse(editor.heat.grab().isNull())
         editor.heat.close()
+        click("全部代理热力图")
+        self.assertFalse(editor.heat_all.grab().isNull())
+        editor.heat_all.close()
         choose(sim)
         self.assertIn("锁定 0 点", editor.info.text())
         self.assertEqual(window.lst_selections.count(), 1)
@@ -273,6 +294,49 @@ class MayaWeightTests(unittest.TestCase):
         self.assertFalse(mc.objExists("Pin_FromPanel"))
         mc.undo()
         self.assertTrue(mc.objExists("Pin_FromPanel"))
+
+    def test_occlusion_pin_pins_covered_region_and_cleans_temp(self):
+        import maya.api.OpenMaya as om
+        from Rigging import ZionClothOcclusionPin as occ_pin
+        mc = self.mc
+        mc.file(new=True, force=True)
+        mc.undoInfo(state=True)
+        root = mc.group(empty=True, name="SK_Hero_Upbody_LOD0")
+        # 内侧躯干对称放置在 Z=0，使径向中心位于 (0, y, 0)，布片外法线指向 +Z
+        body = mc.polyCube(name="Torso_Core", width=12, height=20, depth=4, ch=False)[0]
+        mc.move(0, 10, 0, body, r=True)
+        mc.parent(body, root)
+        # 竖直布片 Y in [0, 20], 位于躯干外侧 Z = 3
+        cloth = mc.polyPlane(name="Sim_Skirt", width=10, height=20, sx=4, sy=8, ax=(0, 0, 1), ch=False)[0]
+        mc.move(0, 10, 3, cloth, r=True)
+        cloth = mc.parent(cloth, root)[0]
+        # 外侧腰带仅覆盖布片上半部 Y in [11, 21], Z in [4, 6]
+        occ = mc.polyCube(name="Belt_Armor", width=14, height=10, depth=2, ch=False)[0]
+        mc.move(0, 16, 5, occ, r=True)
+        mc.parent(occ, root)
+
+        summary = occ_pin.apply_occlusion_pin(
+            cloth,
+            occluder_meshes=None,
+            transition_rings=2,
+            smooth_iterations=2,
+            close_rings=0,
+            margin_rings=0,
+        )
+        self.assertTrue(mc.objExists("Pin_Skirt"))
+        self.assertIn("MaxDistance", weights._layers(cloth))
+        self.assertFalse(mc.ls("tmp_zion_occ_*"))
+
+        _, shape = weights._mesh(cloth)
+        fn = weights._fn(shape)
+        pts = fn.getPoints(om.MSpace.kWorld)
+        vals = weights._read(fn, "MaxDistance", required=True)
+        upper_vals = [vals[i] for i, p in enumerate(pts) if p.y >= 15.0]
+        hem_vals = [vals[i] for i, p in enumerate(pts) if p.y <= 1.0]
+        self.assertTrue(upper_vals and all(v <= 1e-6 for v in upper_vals), upper_vals)
+        self.assertTrue(hem_vals and all(v >= 0.9 for v in hem_vals), hem_vals)
+        self.assertGreater(summary["pinned_count"], 0)
+        self.assertGreater(summary["free_count"], 0)
 
 
 if __name__ == "__main__":

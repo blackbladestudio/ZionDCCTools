@@ -1362,11 +1362,32 @@ def _parse_block_role_and_name(short_node_name):
 	return (None, None, None)
 
 
+def _mesh_history(node, mc_module):
+	"""从网格的非中间 Shape 与 Transform 收集上游历史，避免 Maya 对部分 Transform 返回空历史而漏读 skinCluster。"""
+	if not hasattr(mc_module, "listHistory"):
+		return []
+	targets = []
+	if hasattr(mc_module, "listRelatives"):
+		try:
+			shapes = mc_module.listRelatives(node, shapes=True, noIntermediate=True, fullPath=True, type="mesh") or []
+			if isinstance(shapes, (list, tuple)):
+				targets.extend(s for s in shapes if isinstance(s, str))
+		except Exception:
+			pass
+	targets.append(node)
+	seen = set()
+	result = []
+	for target in targets:
+		for item in (mc_module.listHistory(target, pdo=True) or []):
+			if item not in seen:
+				seen.add(item)
+				result.append(item)
+	return result
+
+
 def _extract_maya_skin_cluster_weights(src_long, num_local_verts, mc_module, check_sim_skin=False):
 	"""从 Maya 源网格读取 skinCluster 骨骼路径与逐顶点 (joint_index, weight) 影响列表；无蒙皮时返回 ([], None)。"""
-	if not hasattr(mc_module, "listHistory"):
-		return [], None
-	history = mc_module.listHistory(src_long, pdo=True) or []
+	history = _mesh_history(src_long, mc_module)
 	skin_clusters = [n for n in history if mc_module.nodeType(n) == "skinCluster"]
 	if not skin_clusters:
 		return [], None
@@ -1905,8 +1926,8 @@ def scan_maya_cloth_scene(only_selected=False, skm_mode=False, scope=None):
 			elif skm_mode and (pinned or in_root or tagged):
 				render_entries.append((node.rsplit("|", 1)[-1], node))
 			else:
-				if skm_mode and (not root or (hasattr(mc, "listHistory") and any(
-						mc.nodeType(h) == "skinCluster" for h in (mc.listHistory(node, pdo=True) or [])))):
+				if skm_mode and (not root or any(
+						mc.nodeType(h) == "skinCluster" for h in _mesh_history(node, mc))):
 					unscoped.append(node)
 				continue
 		color_sets.update(mc.polyColorSet(node, query=True, allColorSets=True) or [])
@@ -2077,8 +2098,44 @@ def _encode_point_bindings(point_count, corners, blocks):
 	return ";".join(fields)
 
 
+def _compact_index_ranges(node, indices):
+	"""将整数面号列表压缩为连续区间（如 node.f[0:100]），避免 Maya cmds O(N²) 开销。"""
+	if not indices:
+		return []
+	ordered = sorted(set(indices))
+	result = []
+	start = prev = ordered[0]
+	for idx in ordered[1:]:
+		if idx == prev + 1:
+			prev = idx
+		else:
+			result.append("%s.f[%d:%d]" % (node, start, prev) if prev > start else "%s.f[%d]" % (node, start))
+			start = prev = idx
+	result.append("%s.f[%d:%d]" % (node, start, prev) if prev > start else "%s.f[%d]" % (node, start))
+	return result
+
+
+def _compact_face_ranges(members):
+	"""将大量单面字符串合并为连续区间（如 node.f[0:100]），避免 Maya cmds O(N²) 开销。"""
+	by_node = {}
+	passthrough = []
+	for item in members:
+		if ".f[" in item and item.endswith("]"):
+			node, rest = item.rsplit(".f[", 1)
+			payload = rest[:-1]
+			if payload.isdigit():
+				by_node.setdefault(node, []).append(int(payload))
+				continue
+		passthrough.append(item)
+	result = list(passthrough)
+	for node in sorted(by_node):
+		result.extend(_compact_index_ranges(node, by_node[node]))
+	return result
+
+
 def _export_staged_fbx(scene_path, face_path, fbx_path):
 	"""仅在独立 mayapy 的临时场景中三角化，保留原蒙皮、材质和骨骼层级。"""
+	import maya.api.OpenMaya as om
 	import maya.cmds as mc
 	import maya.mel as mel
 	mc.loadPlugin("fbxmaya", quiet=True)
@@ -2086,29 +2143,112 @@ def _export_staged_fbx(scene_path, face_path, fbx_path):
 	with open(face_path, encoding="utf-8") as stream:
 		faces = json.load(stream)
 	mesh_nodes = sorted({face.split(".", 1)[0] for members in faces.values() for face in members})
-	sets = []
-	for key, members in faces.items():
+	for key in faces:
 		name = "ZionCloth_" + key
 		if mc.objExists(name):
 			raise ValueError(u"FBX 导出专用面集名被占用 %s" % name)
-		sets.append(mc.sets(members, name=name))
 
-	# FBX 插件三角化会沿用原面号，必须先在 Maya 中让集合跟随拓扑转换。
-	for mesh in mesh_nodes:
-		if mc.polyEvaluate(mesh, face=True) != mc.polyEvaluate(mesh, triangle=True):
-			mc.polyTriangulate(mesh, constructionHistory=True)
-			mc.bakePartialHistory(mesh, prePostDeformers=True)
-	by_mesh = {node: [None] * mc.polyEvaluate(node, face=True) for node in mesh_nodes}
-	for key, name in zip(faces, sets):
-		members = mc.ls(mc.sets(name, query=True) or [], long=True, flatten=True)
+	# 从 JSON 直接构建三角化前的面归属表，避免在高模上创建/展开数十万条单面字符串。
+	pre_counts = {node: mc.polyEvaluate(node, face=True) for node in mesh_nodes}
+	pre_blocks = {node: [None] * count for node, count in pre_counts.items()}
+	for key, members in faces.items():
 		if not members:
-			raise RuntimeError(u"三角化后面集为空 %s" % name)
+			raise RuntimeError(u"面集为空 ZionCloth_%s" % key)
 		for member in members:
 			node, face = member.rsplit(".f[", 1)
 			index = int(face[:-1])
-			if node not in by_mesh or by_mesh[node][index] is not None:
-				raise RuntimeError(u"三角化后面集重叠或归属异常 %s" % name)
-			by_mesh[node][index] = key
+			if node not in pre_blocks or index < 0 or index >= len(pre_blocks[node]) or pre_blocks[node][index] is not None:
+				raise RuntimeError(u"面集重叠或归属异常 ZionCloth_%s" % key)
+			pre_blocks[node][index] = key
+	for node, blocks in pre_blocks.items():
+		if any(b is None for b in blocks):
+			raise RuntimeError(u"网格 %s 存在未归属分区的面。" % node)
+
+	# 蒙皮高模直接对上游中间 ShapeOrig 三角化（避免 bakePartialHistory 卡死），再按顶点集合精确回填材质与区块。
+	by_mesh = {}
+	for mesh in mesh_nodes:
+		if mc.polyEvaluate(mesh, face=True) == mc.polyEvaluate(mesh, triangle=True):
+			by_mesh[mesh] = pre_blocks[mesh]
+			continue
+		fn_before, _ = _mesh_fn(mesh)
+		sgs, sg_indices = fn_before.getConnectedShaders(0)
+		sg_names = [om.MFnDependencyNode(sg).name() for sg in sgs]
+		had_unassigned = any(idx < 0 for idx in sg_indices)
+		orig_counts, orig_corners = fn_before.getVertices()
+		vert_to_orig_faces = [set() for _ in range(fn_before.numVertices)]
+		rem_tris = [c - 2 for c in orig_counts]
+		cursor = 0
+		for f_idx, cnt in enumerate(orig_counts):
+			for v_idx in orig_corners[cursor:cursor + cnt]:
+				vert_to_orig_faces[v_idx].add(f_idx)
+			cursor += cnt
+
+		all_shapes = mc.listRelatives(mesh, shapes=True, fullPath=True, type="mesh") or []
+		inter_shapes = [
+			s for s in all_shapes
+			if mc.getAttr(s + ".intermediateObject")
+			and (mc.listConnections(s + ".outMesh", source=False, destination=True)
+				or mc.listConnections(s + ".worldMesh", source=False, destination=True))
+		]
+		used_orig = bool(inter_shapes)
+		if used_orig:
+			orig = inter_shapes[0]
+			mc.setAttr(orig + ".intermediateObject", 0)
+			mc.polyTriangulate(orig, constructionHistory=False)
+			mc.setAttr(orig + ".intermediateObject", 1)
+		else:
+			mc.polyTriangulate(mesh, constructionHistory=False)
+
+		fn_after, _ = _mesh_fn(mesh)
+		tri_counts, tri_corners = fn_after.getVertices()
+		if any(count != 3 for count in tri_counts):
+			raise RuntimeError(u"FBX 临时网格未完整三角化 %s" % mesh)
+
+		tri_total = len(tri_counts)
+		tri_blocks = [None] * tri_total
+		sg_tri_faces = [[] for _ in sg_names]
+		for t_idx in range(tri_total):
+			v0, v1, v2 = tri_corners[3 * t_idx], tri_corners[3 * t_idx + 1], tri_corners[3 * t_idx + 2]
+			cands = vert_to_orig_faces[v0] & vert_to_orig_faces[v1] & vert_to_orig_faces[v2]
+			if not cands:
+				raise RuntimeError(u"三角化后无法将三角面 %s.f[%d] 映射回原始面。" % (mesh, t_idx))
+			if len(cands) == 1:
+				f_idx = next(iter(cands))
+			else:
+				f_idx = next((cand for cand in cands if rem_tris[cand] > 0), next(iter(cands)))
+			rem_tris[f_idx] -= 1
+			tri_blocks[t_idx] = pre_blocks[mesh][f_idx]
+			if used_orig and sg_indices[f_idx] >= 0:
+				sg_tri_faces[sg_indices[f_idx]].append(t_idx)
+
+		by_mesh[mesh] = tri_blocks
+
+		if used_orig and sg_names:
+			if len(sg_names) == 1 and not had_unassigned:
+				mc.sets(mesh, edit=True, forceElement=sg_names[0])
+			else:
+				for sg_idx, sg_name in enumerate(sg_names):
+					if sg_tri_faces[sg_idx]:
+						mc.sets(_compact_index_ranges(mesh, sg_tri_faces[sg_idx]), edit=True, forceElement=sg_name)
+			if not had_unassigned:
+				_, after_sg_indices = fn_after.getConnectedShaders(0)
+				unassigned_after = sum(1 for idx in after_sg_indices if idx < 0)
+				if unassigned_after:
+					raise RuntimeError(u"网格 %s 重建材质分区后仍有 %d 个未分配面。" % (mesh, unassigned_after))
+
+	# 三角化后再按精确索引区间创建 ZionCloth_* 选择集，确保 FBX SelectionSet 与最终拓扑一致。
+	key_faces = {key: {} for key in faces}
+	for node, blocks in by_mesh.items():
+		for f_idx, key in enumerate(blocks):
+			key_faces[key].setdefault(node, []).append(f_idx)
+	for key in faces:
+		compact = []
+		for node in sorted(key_faces[key]):
+			compact.extend(_compact_index_ranges(node, key_faces[key][node]))
+		if not compact:
+			raise RuntimeError(u"三角化后面集为空 ZionCloth_%s" % key)
+		mc.sets(compact, name="ZionCloth_" + key)
+
 	for node, blocks in by_mesh.items():
 		fn, _ = _mesh_fn(node)
 		counts, corners = fn.getVertices()
@@ -2128,7 +2268,7 @@ def _export_staged_fbx(scene_path, face_path, fbx_path):
 	# 仅导出蒙皮网格实际关联的骨骼树，避免将 ADV FitSkeleton 等辅助骨架带入 FBX 导致根骨重名。
 	skin_joints = set()
 	for mesh in mesh_nodes:
-		for node in (mc.listHistory(mesh, pdo=True) or []):
+		for node in _mesh_history(mesh, mc):
 			if mc.nodeType(node) == "skinCluster":
 				for inf in (mc.skinCluster(node, query=True, influence=True) or []):
 					skin_joints.update(mc.ls(inf, long=True) or [])
@@ -2360,7 +2500,7 @@ def _fbx_fingerprint(scan, bindings, faces, issues):
 			group = om.MFnDependencyNode(obj).name()
 			put([group, mc.listConnections(group + ".surfaceShader", source=True, destination=False) or []])
 		numbers(indices, "i")
-		skins = [x for x in (mc.listHistory(node, pdo=True) or []) if mc.nodeType(x) == "skinCluster"]
+		skins = [x for x in _mesh_history(node, mc) if mc.nodeType(x) == "skinCluster"]
 		if not skins:
 			issues.append(ZionClothValidationIssue("WARNING", "RENDER_NO_SKIN",
 				u"%s 没有 skinCluster，请确认是否应该作为角色部件导出。" % node, [node]))
@@ -2427,11 +2567,14 @@ def _without_temporary_undo():
 @_preserve_selection()
 @_without_temporary_undo()
 def inspect_cloth_scene(scan, skm_mode=False, apply_standard_weight_aliases=True,
-		extra_sets=None, weight_color_sets=None, weight_map_renames=None, export_pin_sets=True):
+		extra_sets=None, weight_color_sets=None, weight_map_renames=None, export_pin_sets=True,
+		active_sim_blocks=None):
 	"""供体检和导出共用的唯一数据准备路径。提取、分区、指纹错误均纳入体检表。
 
 	export_pin_sets 为 False 时不把 Pin_* 点选集写入 USD。固定点本身由 MaxDistance 权重图表达，
 	Pin_* 只是编辑用的选择集；Sel_*、Chaos_* 不受影响。
+	active_sim_blocks 仅用于模式 B：指定本次 USD 只导出的模拟区块列表，其余 Cloth_* 面集显式写入空目标（纯蒙皮），
+	使同一份 SKM FBX 可拆成多个 SimOnly CA（例如裙摆/披风分别使用不同 PhysicsAsset）。
 	"""
 	issues = list(scan.get("scope_issues", []))
 	sim_data = ren_data = bindings = faces = fingerprint = None
@@ -2441,6 +2584,20 @@ def inspect_cloth_scene(scan, skm_mode=False, apply_standard_weight_aliases=True
 		sel = [s for s in sel if not re.match(r"^Pin_", s.rsplit(":", 1)[-1], re.I)]
 	colors = scan["weight_color_sets"] if weight_color_sets is None else weight_color_sets
 	sims, renders = scan["sim_entries"], scan["render_entries"]
+	active_set = None
+	if active_sim_blocks is not None:
+		if not skm_mode:
+			issues.append(ZionClothValidationIssue("ERROR", "ACTIVE_SIM_BLOCKS_MODE",
+				u"active_sim_blocks 仅支持模式 B（SimOnly）。", []))
+		else:
+			active_set = {b.strip() for b in active_sim_blocks if b and b.strip()}
+			available_blocks = {b for b, _ in sims}
+			missing_blocks = sorted(active_set - available_blocks)
+			if missing_blocks:
+				issues.append(ZionClothValidationIssue("ERROR", "UNKNOWN_ACTIVE_SIM_BLOCK",
+					u"未在扫描结果中找到指定的模拟区块：%s" % ", ".join(missing_blocks), []))
+			sims = [(b, n) for b, n in sims if b in active_set]
+	scan_for_sim = dict(scan, sim_entries=sims) if active_set is not None else scan
 	sim_nodes = [n for _, n in sims]
 	ren_nodes = [n for _, n in renders]
 
@@ -2449,7 +2606,7 @@ def inspect_cloth_scene(scan, skm_mode=False, apply_standard_weight_aliases=True
 
 	if sims:
 		try:
-			bad = _sim_source_issues(scan)
+			bad = _sim_source_issues(scan_for_sim)
 			issues.extend(bad)
 			if not bad:
 				sim_data = _extract_maya_combined_mesh(sims, "SimMesh", True, sel, colors, check_sim_skin=skm_mode)
@@ -2466,6 +2623,8 @@ def inspect_cloth_scene(scan, skm_mode=False, apply_standard_weight_aliases=True
 	elif skm_mode:
 		try:
 			bindings, faces = _collect_skm_blocks(scan)
+			if active_set is not None:
+				bindings = {k: (v if (v and v[0] in active_set) else []) for k, v in bindings.items()}
 			if not any(bindings.values()):
 				fail("SKM_EMPTY_BINDINGS", u"角色全部保持纯蒙皮，请为至少一个渲染分区指定模拟代理。", ren_nodes)
 		except Exception as exc:
@@ -2494,13 +2653,13 @@ def inspect_cloth_scene(scan, skm_mode=False, apply_standard_weight_aliases=True
 		fail("UNIT_MISMATCH", u"场景单位需为 cm。", [])
 	if skm_mode and bindings:
 		try:
-			fingerprint, joints = _fbx_fingerprint(scan, bindings, faces, issues)
+			fingerprint, joints = _fbx_fingerprint(scan_for_sim, bindings, faces, issues)
 		except Exception as exc:
 			# 指纹无法计算时不得推荐仅更新 USD。
 			issues.append(ZionClothValidationIssue("WARNING", "SKM_FINGERPRINT",
 				u"未能完整比对 SKM，请成对导出：%s" % exc, ren_nodes))
-	_locate_issues(issues, sim_data, scan, faces)
-	rows = build_cloth_check_rows(scan, sim_data, ren_data, bindings, issues, skm_mode)
+	_locate_issues(issues, sim_data, scan_for_sim, faces)
+	rows = build_cloth_check_rows(scan_for_sim, sim_data, ren_data, bindings, issues, skm_mode)
 	sew_count = sum(len(pairs) for pairs in getattr(sim_data, "sewings", {}).values())
 	log = [
 		u"模式 %s · %s · LOD0" % ("B" if skm_mode else "A", scan["scene_unit"]),
@@ -2527,12 +2686,13 @@ def export_maya_cloth_to_usd(
 	export_fbx=True,
 	fbx_output_path=None,
 	scope=None,
-	export_pin_sets=True
+	export_pin_sets=True,
+	active_sim_blocks=None
 ):
 	"""重新读取锁定的范围并复用体检结果，临时三角化及复制不会修改源网格。"""
 	scan = scan_maya_cloth_scene(only_selected=only_selected, skm_mode=skm_mode, scope=scope)
 	report = inspect_cloth_scene(scan, skm_mode, apply_standard_weight_aliases, extra_sets, weight_color_sets, weight_map_renames,
-		export_pin_sets=export_pin_sets)
+		export_pin_sets=export_pin_sets, active_sim_blocks=active_sim_blocks)
 	errors = [str(issue) for issue in report["issues"] if issue.severity == "ERROR"]
 	if errors:
 		raise ValueError(u"体检未通过，已阻断导出：\n" + "\n".join(errors))
