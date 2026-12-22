@@ -144,6 +144,38 @@ class ZionToolboxIntegrationTests(unittest.TestCase):
 				with self.assertRaises(ValueError):
 					horse._check_horse_bake(["ctrl.rx"], (0, 3))
 
+	def test_horse_adv_launcher_and_output_preflight(self):
+		with tempfile.TemporaryDirectory() as tmp:
+			base = Path(tmp)
+			mods, _, _, _, warnings = _make_fake_maya(base)
+			with patch.dict(sys.modules, mods), patch.object(sys, "path", [str(_SCRIPTS_DIR)] + sys.path):
+				from Animation import ZionHorseADV as horse
+				self.assertIn("FemaleBase", horse.getData()["rigFile_path"])
+				cmds = horse.cmds
+				cmds.pluginInfo = lambda *a, **k: False
+				events = []
+				cmds.loadPlugin = lambda name, **k: events.append(name)
+				with patch.object(horse, "_win", side_effect=lambda: events.append("window")):
+					horse.main()
+				self.assertEqual(events, ["fbxmaya", "window"])
+
+				out = base / "out"
+				out.mkdir()
+				rig, clip = base / "horse.ma", base / "walk.v2.FbX"
+				rig.touch()
+				clip.touch()
+				(out / "walk.v2.ma").touch()
+				fields = {"fbxPath_tfb": base, "rigFile_path_tfb": rig, "animExport_tfb": out}
+				cmds.textFieldButtonGrp = lambda key, **k: str(fields[key])
+				cmds.radioCollection = lambda key, **k: "batch_rb" if key == "proceModule_rc" else "mayaFile_rb"
+				cmds.optionMenu = lambda *a, **k: "Keep"
+				cmds.textScrollList = lambda *a, **k: [clip.name]
+				self.assertEqual(horse.exportFileName(clip.name), "walk.v2.ma")
+				with patch.object(cmds, "file", create=True) as scene:
+					horse.TransferAnim({}, [], [], [], {}, retarget_options={})
+					scene.assert_not_called()
+				self.assertIn("避免覆盖", warnings[-1])
+
 	def test_bootstrap_catalog_panel_and_menu(self):
 		try:
 			from PySide2 import QtWidgets
