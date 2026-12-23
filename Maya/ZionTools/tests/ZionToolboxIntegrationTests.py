@@ -176,6 +176,47 @@ class ZionToolboxIntegrationTests(unittest.TestCase):
 					scene.assert_not_called()
 				self.assertIn("避免覆盖", warnings[-1])
 
+	def test_horse_ma_clip_and_mode(self):
+		with tempfile.TemporaryDirectory() as tmp:
+			base = Path(tmp)
+			mods, _, _, _, warnings = _make_fake_maya(base)
+			with patch.dict(sys.modules, mods), patch.object(sys, "path", [str(_SCRIPTS_DIR)] + sys.path):
+				from Animation import ZionHorseADV as horse
+				clip_path = base / "walk.MA"
+				source = (
+					'currentUnit -l m -a deg -t ntscf;\n'
+					'createNode transform -n "source:Foot";\n'
+					'setAttr ".FKIKBlend" 0;\n'
+					'createNode animCurveTL -n "walk_tx";\n'
+					'setAttr -s 2 ".ktv[0:1]" 0 1 20 3;\n'
+					'connectAttr "walk_tx.o" "source:Foot.tx";\n'
+				)
+				clip_path.write_text(source, encoding="utf-8")
+				clip = horse._ma.read_clip(clip_path)
+				self.assertEqual(clip.unit, "ntscf")
+				self.assertEqual(clip.switches, {"Foot.FKIKBlend": 0.0})
+				self.assertEqual(clip.curves["Foot.tx"].times, [0, 20])
+				self.assertEqual(clip.curves["Foot.tx"].values, [100, 300])
+				clip_path.write_text(source.replace("20 3", "0 3"), encoding="utf-8")
+				with self.assertRaisesRegex(ValueError, "时间重复"):
+					horse._ma.read_clip(clip_path)
+
+				(base / "idle.fbx").touch()
+				(base / "rig.mb").touch()
+				(base / "skip.txt").touch()
+				horse.cmds.optionMenu = lambda *a, **kw: True if kw.get("exists") else 2
+				with patch.object(horse.cmds, "textScrollList", create=True) as files:
+					horse._ma.populate(tmp)
+					self.assertEqual(files.call_args.kwargs["append"], ["walk.MA"])
+					horse.cmds.optionMenu = lambda *a, **kw: 1
+					horse._ma.populate(tmp)
+					self.assertEqual(files.call_args.kwargs["append"], ["idle.fbx", "rig.mb", "walk.MA"])
+				horse.cmds.optionMenu = lambda *a, **kw: True if kw.get("exists") else 2
+				with patch.object(horse, "TransferAnim") as convert:
+					horse.transferFrame()
+					convert.assert_not_called()
+				self.assertIn("Import", warnings[-1])
+
 	def test_bootstrap_catalog_panel_and_menu(self):
 		try:
 			from PySide2 import QtWidgets

@@ -1,6 +1,8 @@
 # -*- coding: utf-8 -*-
-"""四足迁移 ADV，使用批量转换窗口自动识别同骨架 ADV 马匹。"""
+"""四足迁移 ADV，支持 FBX 批量转换和按命名空间导入 MA 动画。"""
 from pathlib import Path
+import runpy
+from types import SimpleNamespace
 
 import maya.cmds as cmds
 import maya.mel as mel
@@ -11,29 +13,45 @@ import math
 import re
 import maya.api.OpenMaya as om
 
+# Load the companion beside this entry point, even if a third-party Animation package is active.
+_ma = SimpleNamespace(**runpy.run_path(str(Path(__file__).with_name('ma_animation.py'))))
+
+
 def _win():
     if cmds.window("fbxToAdv_win", ex=1):
         cmds.deleteUI("fbxToAdv_win", wnd=1)
     if cmds.windowPref("fbxToAdv_win", ex=1):
         cmds.windowPref("fbxToAdv_win", r=1)
-    cmds.window("fbxToAdv_win", t=u"批量转换fbx动画", wh=(340, 350),rtf=1, s=0)
-    cmds.columnLayout(adj=1)
-    cmds.rowColumnLayout(nc=1, ro=(1, 'both', 5))
-    cmds.textFieldButtonGrp('fbxPath_tfb', l=u'FBX路径:', tx='', bl=u'打开', cw=[(1,50), (2,240), (3,45)], bc = lambda*args:fileDilog('select'))
+    cmds.window("fbxToAdv_win", t=" ", wh=(402, 350),rtf=1, s=1)
+    cmds.columnLayout(adj=1,rs=3)
+    cmds.rowLayout(nc=2,adj=2,cw2=(88,310))
+    cmds.optionMenu('advInputMode',cc=_ma.toggle)
+    cmds.menuItem(label='FBX 路径')
+    cmds.menuItem(label='MA 动画')
+    cmds.textFieldButtonGrp('fbxPath_tfb',l='',tx='',bl='打开',cw3=(1,240,52),ad3=2,
+                            bc=lambda *_:fileDilog('select'),
+                            cc=lambda *_:_ma.populate(cmds.textFieldButtonGrp('fbxPath_tfb',q=True,tx=True)))
     cmds.setParent('..')
-    cmds.rowColumnLayout(nc=1, cat=(1, 'left', 8))
+    cmds.columnLayout(adj=1)
     cmds.textScrollList('fbxFileList_tsl',w=325, h=200, ams=True)
     cmds.setParent('..')
     cmds.separator(st='single', h=5)
-    cmds.rowColumnLayout(nc=2, cw=[(1, 50), (2, 100)], ro=(1, 'both', 5), cs=[(1, 5), (2, 5)])
+    cmds.rowColumnLayout('advCharacterRow',nc=2, cw=[(1, 50), (2, 100)], ro=(1, 'both', 5), cs=[(1, 5), (2, 5)])
     cmds.text(l=u'角色选择:')
     chara_optionMenu()      #添加角色选择菜单
     cmds.setParent('..')
-    cmds.columnLayout(adj=1)
+    cmds.columnLayout('advMARig',adj=1,manage=False,visible=False)
+    cmds.textFieldButtonGrp('advMAReference',l='绑定文件',bl='加载',editable=False,
+                            placeholderText='打开 Reference Editor 添加引用',cw3=(65,250,52),ad3=2,
+                            bc=_ma.reference_editor)
+    cmds.setParent('..')
+    cmds.columnLayout('advFBXRig',adj=1)
     cmds.textFieldButtonGrp('rigFile_path_tfb', l=u'绑定文件:', bl=u'加载',tx="",
                             cw=[(1,50), (2,100), (3,45)], cat=(2, 'left', 5), bc = lambda *args:fileDilog('character'), vis=1, ad3=2)
     cmds.setParent('..')
-    cmds.separator(st='single', h=10)
+    cmds.frameLayout('advRetargetFrame',l='FBX 转换设置',collapsable=True,collapse=False,
+                     collapseCommand=_ma.resize,expandCommand=_ma.resize)
+    cmds.columnLayout(adj=1)
     cmds.rowColumnLayout(nc=2)
     cmds.rowColumnLayout(nc=3, cw=[(1, 50), (2, 60), (3, 60)], ro=(1, 'both', 5), cs=[(1, 5), (2, 5), (3, 5)])
     cmds.text(l=u'根部跟随:')
@@ -82,8 +100,9 @@ def _win():
                       ann=u'60fps，留空使用整段；有松手时填写握持段，如 20-50,70-120。批量时每个文件使用相同设置。')
     cmds.checkBoxGrp('retargetLeftGripStretch_cbg', l1=u'够不到时允许左臂伸长', v1=False, en=False,
                      ann=u'优先贴合握把；只在目标手臂较短、够不到时用 ADV 伸缩。关闭则保留骨长。')
-    cmds.text(l=u'目标绑定文件请保存为控制器默认姿势', align='left')
     cmds.setParent('..')
+    cmds.columnLayout('advOutput',adj=1)
+    cmds.text(l=u'目标绑定文件请保存为控制器默认姿势', align='left')
     cmds.rowColumnLayout(nc=1)
     cmds.rowColumnLayout(nc=3, cw=[(1, 45), (2, 45), (3, 80)], ro=(1, 'both', 5), cs=[(1, 5), (2, 5), (3, 5)])
     cmds.radioCollection('proceModule_rc')
@@ -103,8 +122,12 @@ def _win():
     cmds.setParent('..')
     cmds.columnLayout(adj=1, rs=5)
     cmds.button('transfer_bt', l=u'传递FBX动画', c=lambda *args: transferFrame())
+    cmds.setParent('..')
+    cmds.setParent('..')
     cmds.button(l=u'使用文档', c=lambda *args: helpPage())
     cmds.setParent('..')
+    cmds.setParent('..')
+    _ma.build_tools()
     cmds.showWindow()
     cmds.optionMenu('specialChara_optM', e=1, v='基础女')
     character_dict = getData()['rigFile_path']
@@ -211,17 +234,7 @@ def fileDilog(typ):        #打开文件夹对话框，通过输出类型获取�
             return
         filePath = paths[0]
         cmds.textFieldButtonGrp('fbxPath_tfb',tx=filePath, e=1)
-        cmds.textScrollList('fbxFileList_tsl',e=1, ra=1)
-        all_files = []
-        file_name = []
-        with os.scandir(filePath) as entries:
-            for entry in entries:
-                if entry.is_file() and entry.name.lower().endswith(('.fbx', '.ma', '.mb')):
-                    # 显式拼接路径（兼容性更好）
-                    full_path = '{}/{}'.format(filePath, entry.name)
-                    all_files.append(full_path)
-                    file_name.append(entry.name)
-        cmds.textScrollList('fbxFileList_tsl',e=1, append=file_name)
+        _ma.populate(filePath)
     elif typ == 'export':
         import_path = cmds.textFieldButtonGrp('fbxPath_tfb', q=1, tx=1)
         folder_path = os.path.dirname(import_path)
@@ -244,7 +257,9 @@ def fileDilog(typ):        #打开文件夹对话框，通过输出类型获取�
 def helpPage():
     cmds.confirmDialog(
         title='四足迁移ADV',
-        message='请先保存场景。选择动画目录，再加载同骨架 ADV 马匹绑定。\n'
+        message='MA 动画：加载引用，点 Refresh 选择目标命名空间，再点 Import。\n'
+                '导入会切换全场景帧率。DeleteKey 会删除该目标的直接动画，包括手动键。\n\n'
+                'FBX 路径：请先保存场景。选择动画目录，再加载同骨架 ADV 马匹绑定。\n'
                 '工具会自动识别马匹并以 60 fps 烘焙 FK，无需选择马匹预设。\n'
                 '单选用于预览，多选或批量请另选导出目录，输出 MAYA 或 FBX。\n'
                 'Keep 保持绑定根部，Copy 传递源 root 运动。',
@@ -2034,6 +2049,9 @@ def TransferAnim(main,assBone, accBone, facailBone, limbs_dict, retarget_options
         _hintWin()
 
 def transferFrame():
+    if cmds.optionMenu('advInputMode',exists=True) and _ma.is_ma():
+        cmds.warning('MA 模式请使用 Import。')
+        return
     #查找角色对应的数据
     def find_class(character, character_dict):
         for key, value in character_dict.items():
