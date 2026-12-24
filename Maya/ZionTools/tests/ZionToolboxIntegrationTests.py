@@ -250,7 +250,7 @@ class ZionToolboxIntegrationTests(unittest.TestCase):
 
 					# 2. 全部工具均以 Zion 前缀命名并展开在主分类目录下
 					count = Zion_ToolsMenu.sync_hh(fw_root)
-					self.assertEqual(count, 29)
+					self.assertEqual(count, 30)
 					for key in Zion_ToolsMenu.LABELS:
 						self.assertTrue(key.startswith("Zion") and "_" not in key, key)
 					group_map = {folder: dict(tools) for folder, _, tools in Zion_ToolsMenu.GROUPS}
@@ -259,6 +259,17 @@ class ZionToolboxIntegrationTests(unittest.TestCase):
 					self.assertIn("ZionCameraExportTool", group_map["Animation"])
 					self.assertEqual(group_map["Animation"]["ZionHorseADV"], "四足迁移ADV")
 					self.assertIn("ZionChaosClothUsdExporter", group_map["Rigging"])
+					self.assertEqual(group_map["Rigging"]["ZionKawaiiBones"], "Kawaii 动态骨骼工具")
+					bones = Zion_ToolsMenu.load_tool("ZionKawaiiBones")
+					self.assertEqual(bones.__name__, "Rigging.ZionKawaiiBones")
+					self.assertTrue(callable(bones.main))
+					for script in ("Start_KawaiiBones.py", "Stop_KawaiiBones.py", "maya_kawaii_bones.py"):
+						self.assertTrue((Path(bones.receiver_dir()) / script).is_file(), script)
+					with patch.object(bones.cmds, "optionVar", return_value=False, create=True):
+						self.assertEqual(bones.project_path(), "")
+						with self.assertRaisesRegex(ValueError, "选择 UE 工程"):
+							bones.inbox_path()
+					self.assertEqual(bones.mesh_package("SkeletalMesh'/Game/Test/SK_A.SK_A'"), "/Game/Test/SK_A")
 					for key, expected_mod in (
 						("ZionHorseADV", "Animation.ZionHorseADV"),
 						("ZionRenameTool", "Modeling.ZionRenameTool"),
@@ -306,7 +317,7 @@ class ZionToolboxIntegrationTests(unittest.TestCase):
 						conn.commit()
 					finally:
 						conn.close()
-					self.assertEqual(Zion_ToolsMenu.sync_hh(fw_root), 29)
+					self.assertEqual(Zion_ToolsMenu.sync_hh(fw_root), 30)
 					self.assertFalse(stale_help.exists())
 					self.assertFalse(stale_hive.exists())
 					self.assertFalse(stale_hive_icon.exists())

@@ -55,6 +55,7 @@ _BASE_GROUPS = (
 	("Rigging", "绑定", (
 		("ZionChaosClothUsdExporter", "角色分块布料USD导出工具"),
 		("ZionDynRigging", "角色骨骼工具"),
+		("ZionKawaiiBones", "Kawaii 动态骨骼工具"),
 		("ZionRenameBoneTool", "骨骼重命名"),
 		("ZionDriverSlider", "创建修型骨骼"),
 		("ZionCopySkinWeights", "多模型复制蒙皮权重"),

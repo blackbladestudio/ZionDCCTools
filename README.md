@@ -2,6 +2,15 @@
 
 BlackBlade Studio 的 DCC 工具集。GitHub Releases 仅分发 Maya 核心包，工作室成员可在 BlackBlade Hub 中安装和更新。
 
+## Kawaii 动态骨骼工具
+
+在 Maya 中打开 **ZionTools → 全部工具分类 → 绑定 → Kawaii 动态骨骼工具**。支持 Maya 2022 / 2024（Python 3），配套 UE 5.8、Kawaii Physics 1.21.0。需在 UE 工程中启用 Kawaii Physics、Python Editor Script Plugin、Editor Scripting Utilities 和 Geometry Script。本工具不包含这些插件。
+
+1. 在面板点「打开 UE 脚本目录」，在 UE「工具 → 执行 Python 脚本」运行其中的 `Start_KawaiiBones.py`。三个脚本请保留在同一目录。每次启动 UE 后需手动运行一次；启动时会检查最新一份配置。运行 `Stop_KawaiiBones.py` 可停止接收。
+2. 点「选择 UE 工程」指定本机 `.uproject`，粘贴 UE 中目标骨骼网格的复制引用。勾选骨链的固定根并调参，子孙关节随链导出。七节示意链仅供对比，不代表 UE 模拟结果。
+3. 点「导出 Kawaii 配置 JSON」，保存到工程的 `Saved/KawaiiBones/`。另存至其他目录仅作备份。工具不导入网格或修改蒙皮，目标网格必须已有对应骨链。
+4. 在 UE 核对目标网格、碰撞和蓝图路径，确认后才会创建并保存新蓝图。结果位于 `/Game/Developers/<用户名>/KawaiiBones/`，不会自动绑定到网格。回执显示在 Maya 面板；未收到回执时请检查 UE 输出日志和工程路径。在测试网格副本上指定 Post Process Anim Blueprint 后再验证动画与碰撞。
+
 ## 四足迁移ADV
 
 在 Maya 中打开 **ZionTools → 全部工具分类 → 动画 → 四足迁移ADV**。窗口左上角可切换「FBX 路径」和「MA 动画」。两种模式分别记住目录和选择。
